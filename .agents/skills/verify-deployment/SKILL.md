@@ -9,7 +9,7 @@ Use this skill whenever a student asks to **verify their progress**, **assess/gr
 
 ## Lab & Curriculum Association (Lab 7)
 - **Target Lab**: `[7] Using AI for Sec Ops - Creating your Sec Agent Lab` (`lab_7` / `lab-07-secops-codemender-agent`)
-- **Lab Guide Reference**: *Wiz & CodeMender MCP · Security Agent Lab* (`Lab07-CloudRun-Service-Deploy-1`, `codemender-mcp`, `codemender-runner-mcp`, Wiz MCP, GitHub MCP, Cloud Logging MCP, and Cloud Armor)
+- **Lab Guide Reference**: *CodeMender MCP · Security Agent Lab* (`Lab07-CloudRun-Service-Deploy-1`, `codemender-mcp`, `codemender-runner-mcp`, optional Wiz MCP, GitHub MCP, Cloud Logging MCP, and Cloud Armor)
 - **Structure**: **Labs contain Goals. Goals contain Steps.**
 - Every goal evaluated by this skill (`goal-1-target-app-deployment`, `goal-2-codemender-mcp-deployment`, `goal-3-enterprise-mcp-connectors`, `goal-4-hitl-remediation`, `goal-5-cloud-armor-protection`) belongs to **Lab 7** and reports under `lab_7` in the Web Assessor Application (WAA).
 
@@ -78,7 +78,7 @@ Students complete Lab 7 across **5 sequential Goals** (`goal-1-target-app-deploy
 
 1. **Step 1 — CodeMender Storage, BigQuery Dataset & Runtime IAM (25 pts)**
    - **1.1 BigQuery Dataset `codemender` & GCS Transit Bucket `gs://codemender-reports-<project_id>` (13 pts)**: Verifies dataset `<project_id>.codemender` and the GCS transit bucket for code snapshots/SARIF exist.
-   - **1.2 Runtime Service Account (`codemender-mcp-sa`) & Least-Privilege IAM (12 pts)**: Verifies `codemender-mcp-sa@<project_id>.iam.gserviceaccount.com` (or `codemender-mcp@...`) is active with BigQuery, Cloud Logging, Storage, and Cloud Run Job execution roles.
+   - **1.2 Runtime Service Account (`codemender-mcp-sa`) & Least-Privilege IAM (12 pts)**: Verifies `codemender-mcp-sa@<project_id>.iam.gserviceaccount.com` (or `codemender-mcp@...`) is active and checks BigQuery data roles (`WRITER`, `OWNER`, `READER`, `roles/bigquery.dataEditor`, `roles/bigquery.dataViewer`, `roles/bigquery.admin`, `roles/bigquery.user`) across **both dataset-scoped `codemender` `access` bindings and project-level IAM bindings**, combined with project-level `roles/bigquery.jobUser` (`dataset_iam_roles` + `project_iam_roles`), Cloud Logging, Storage, and Cloud Run Job execution roles.
 2. **Step 2 — `codemender-mcp-server` Cloud Run Service & `codemender-runner` Job (25 pts)**
    - **2.1 `codemender-mcp-server` Ready & `/healthz` Healthy (15 pts)**: Verifies Cloud Run service `codemender-mcp-server` (or `codemender-mcp`) is `Ready` and `GET /healthz` returns `status == "healthy"` bound to dataset `codemender`.
    - **2.2 Ephemeral `codemender-runner` Cloud Run Job Deployed (10 pts)**: Verifies Cloud Run Job `codemender-runner` exists in `<region>` with a valid sandbox container image.
@@ -91,21 +91,23 @@ Students complete Lab 7 across **5 sequential Goals** (`goal-1-target-app-deploy
 
 ---
 
-#### `goal-3-enterprise-mcp-connectors` — **Goal 3: Configure Wiz, GitHub & Cloud Logging MCP Connectors & Telemetry (100 Points Total)**
-*(Covers Lab Modules: **Configure Wiz MCP Connector**, **Configure GitHub MCP Connector**, **Configure Cloud Logging MCP Connector**, & **Part 1 Investigation Readiness**)*
+#### `goal-3-enterprise-mcp-connectors` — **Goal 3: Configure Wiz (Optional), GitHub & Cloud Logging MCP Connectors & Telemetry (100 Points Total)**
+*(Covers Lab Modules: **Optional Wiz MCP Connector**, **Configure GitHub MCP Connector**, **Configure Cloud Logging MCP Connector**, & **Part 1 Investigation Readiness**)*
 
-1. **Step 1 — Wiz Cloud Onboarding & Wiz MCP Secret Manager Credentials (25 pts)**
-   - **1.1 GCP Project Onboarded to Wiz (Wiz Service Account / IAM Binding) (10 pts)**: Verifies Wiz cloud connector onboarding IAM bindings or service account in `<project_id>`.
-   - **1.2 Wiz MCP Credentials Stored in Secret Manager (`wiz-mcp-client-id` & `wiz-mcp-client-secret`) (15 pts)**: Confirms Secret Manager secrets `wiz-mcp-client-id` and `wiz-mcp-client-secret` (or `wiz-client-secret`) exist with `ENABLED` versions (and validates Wiz OAuth client credentials if accessible, without logging secret values).
-2. **Step 2 — GitHub MCP Credentials & Gemini Enterprise Org Policy Readiness (25 pts)**
-   - **2.1 Fine-Grained GitHub PAT Stored in Secret Manager (`github-mcp-pat`) (15 pts)**: Confirms `github-mcp-pat` (or `codemender-github-token` / `github-token`) is `ENABLED` in Secret Manager.
-   - **2.2 Gemini Enterprise Custom MCP Org Policy Unblocked (`disableCustomMcpServerConnector`) (10 pts)**: Confirms effective Org Policy `discoveryengine.managed.disableCustomMcpServerConnector` is not enforced on `<project_id>` (and records any active Discovery Engine Custom MCP data stores).
-3. **Step 3 — Google Cloud Logging Remote MCP Server (`https://logging.googleapis.com/mcp`) (25 pts)**
-   - **3.1 Cloud Logging API, Remote MCP Endpoint Enabled & `roles/logging.viewer` IAM (15 pts)**: Verifies `logging.googleapis.com` is `ENABLED`, `roles/logging.viewer` is bound, and live JSON-RPC `tools/list` against `https://logging.googleapis.com/mcp` succeeds, exposing `list_log_entries` and `list_log_names`.
-   - **3.2 Live MCP Tool Invocation Against `https://logging.googleapis.com/mcp` (10 pts)**: Executes a live read-only MCP `tools/call` (`list_log_names` / `list_log_entries`) scoped to `projects/<project_id>`.
-4. **Step 4 — Seeded CodeMender Telemetry in Cloud Logging & Cross-Signal Correlation (25 pts)**
-   - **4.1 Seeded `logs/codemender` Telemetry (`CODEMENDER_SCAN_STARTED`, `CODEMENDER_FINDING`, `CODEMENDER_SANDBOX_ERROR`) (15 pts)**: Queries `projects/<project_id>/logs/codemender` to confirm all 3 lab log events (`CM-0001` `CWE-89` finding, scan start, and `CM-0003` sandbox error) are present.
-   - **4.2 Cross-Signal Log Correlation via `codemender-mcp-server` (`get_issue_logs` / `search_codemender_logs`) (10 pts)**: Calls `get_issue_logs(issue_id="CM-0001")` / `search_codemender_logs` on `codemender-mcp-server` and verifies correlated log retrieval.
+> **Optional Wiz Scoring & Reweighting (`PR #4` Alignment):** Wiz integration was removed from `codemender-mcp` in PR #4, so Pillar 1 is evaluated **only when Wiz IAM principals (`"wiz"` in project IAM/service accounts) or Wiz secrets (`wiz-mcp-client-id` + `wiz-mcp-client-secret`, or `wiz-client-secret`) are configured**. When Wiz is absent, Checks **1.1** and **1.2** are marked `SKIPPED` (`0/0 pts`, `passed=True`, rendered as `SKIPPED` in the Step Summary Scorecard) and Pillars 2, 3, and 4 are proportionally reweighted from `75` base points to **`33 / 33 / 34 = 100` pts** so a Wiz-free deployment still achieves `100/100` (`PASS`).
+
+1. **Step 1 — Wiz Cloud Onboarding & Wiz MCP Secret Manager Credentials (`25 pts` when Wiz configured; `SKIPPED` `0/0 pts` when absent)**
+   - **1.1 GCP Project Onboarded to Wiz (Wiz Service Account / IAM Binding) (`10 pts` if Wiz configured; `SKIPPED` `0/0 pts` otherwise)**: Verifies Wiz cloud connector onboarding IAM bindings or service account in `<project_id>` when Wiz is configured.
+   - **1.2 Wiz MCP Credentials Stored in Secret Manager (`wiz-mcp-client-id` & `wiz-mcp-client-secret`) (`15 pts` if Wiz configured; `SKIPPED` `0/0 pts` otherwise)**: Confirms Secret Manager secrets `wiz-mcp-client-id` and `wiz-mcp-client-secret` (or `wiz-client-secret`) exist with `ENABLED` versions (and validates Wiz OAuth client credentials if accessible, without logging secret values) when Wiz is configured.
+2. **Step 2 — GitHub MCP Credentials & Gemini Enterprise Org Policy Readiness (`25 pts` with Wiz; `33 pts` when Wiz skipped)**
+   - **2.1 Fine-Grained GitHub PAT Stored in Secret Manager (`github-mcp-pat`) (`15 pts` with Wiz; `20 pts` when Wiz skipped)**: Confirms `github-mcp-pat` (or `codemender-github-token` / `github-token`) is `ENABLED` in Secret Manager.
+   - **2.2 Gemini Enterprise Custom MCP Org Policy Unblocked (`disableCustomMcpServerConnector`) (`10 pts` with Wiz; `13 pts` when Wiz skipped)**: Confirms effective Org Policy `discoveryengine.managed.disableCustomMcpServerConnector` is not enforced on `<project_id>` (and records any active Discovery Engine Custom MCP data stores).
+3. **Step 3 — Google Cloud Logging Remote MCP Server (`https://logging.googleapis.com/mcp`) (`25 pts` with Wiz; `33 pts` when Wiz skipped)**
+   - **3.1 Cloud Logging API, Remote MCP Endpoint Enabled & `roles/logging.viewer` IAM (`15 pts` with Wiz, `7` partial; `20 pts` when Wiz skipped, `10` partial)**: Verifies `logging.googleapis.com` is `ENABLED`, `roles/logging.viewer` is bound, and live JSON-RPC `tools/list` against `https://logging.googleapis.com/mcp` succeeds, exposing `list_log_entries` and `list_log_names`.
+   - **3.2 Live MCP Tool Invocation Against `https://logging.googleapis.com/mcp` (`10 pts` with Wiz; `13 pts` when Wiz skipped)**: Executes a live read-only MCP `tools/call` (`list_log_entries`) scoped to `projects/<project_id>`.
+4. **Step 4 — Seeded CodeMender Telemetry in Cloud Logging & Cross-Signal Correlation (`25 pts` with Wiz; `34 pts` when Wiz skipped)**
+   - **4.1 Seeded `logs/codemender` Telemetry (`CODEMENDER_SCAN_STARTED`, `CODEMENDER_FINDING`, `CODEMENDER_SANDBOX_ERROR`) (`15 pts` with Wiz, `7` partial; `20 pts` when Wiz skipped, `10` partial)**: Queries `projects/<project_id>/logs/codemender` to confirm all 3 lab log events (`CM-0001` `CWE-89` finding, scan start, and `CM-0003` sandbox error) are present.
+   - **4.2 Cross-Signal Log Correlation via `codemender-mcp` / `codemender-mcp-server` (`search_codemender_logs`) (`10 pts` with Wiz; `14 pts` when Wiz skipped)**: Calls `search_codemender_logs(log_name="codemender", hours_ago=720, limit=20)` on the deployed CodeMender MCP service and verifies correlated log retrieval.
 
 ---
 
