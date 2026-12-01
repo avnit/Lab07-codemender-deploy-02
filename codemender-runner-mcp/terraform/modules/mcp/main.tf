@@ -178,6 +178,10 @@ resource "google_cloud_run_v2_service" "mcp" {
         value = google_bigquery_dataset.codemender.dataset_id
       }
       env {
+        name  = "BQ_TABLE"
+        value = var.bq_table
+      }
+      env {
         name  = "BQ_LOCATION"
         value = var.bq_location
       }

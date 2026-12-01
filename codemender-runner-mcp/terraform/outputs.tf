@@ -15,21 +15,21 @@
 # Governing: docs/openspec/specs/wif/spec.md#req-0001, docs/openspec/specs/wif/spec.md#req-0005
 
 output "gcp_workload_identity_provider" {
-  description = "Full resource name of the Workload Identity Provider for GitHub Actions secret CODEMENDER_WORKLOAD_IDENTITY_PROVIDER."
-  value       = module.wif.gcp_workload_identity_provider
+  description = "Full resource name of the Workload Identity Provider for GitHub Actions secret CODEMENDER_WORKLOAD_IDENTITY_PROVIDER (null when WIF is disabled)."
+  value       = length(module.wif) > 0 ? module.wif[0].gcp_workload_identity_provider : null
 }
 
 output "gcp_service_account" {
-  description = "Service Account email for GitHub Actions secret CODEMENDER_SERVICE_ACCOUNT."
-  value       = module.wif.gcp_service_account
+  description = "Service Account email for GitHub Actions secret CODEMENDER_SERVICE_ACCOUNT (null when WIF is disabled)."
+  value       = length(module.wif) > 0 ? module.wif[0].gcp_service_account : null
 }
 
 output "execution_mode" {
   description = "Configured CodeMender execution mode ('local' or 'cloud_run')."
-  value       = module.wif.execution_mode
+  value       = var.execution_mode
 }
 
 output "next_step_private_key_injection" {
-  description = "One-line command to securely inject the GitHub App Private Key using GitHub CLI without exposing it in Terraform state."
-  value       = module.wif.next_step_private_key_injection
+  description = "One-line command to securely inject the GitHub App Private Key using GitHub CLI without exposing it in Terraform state (null when WIF is disabled)."
+  value       = length(module.wif) > 0 ? module.wif[0].next_step_private_key_injection : null
 }
