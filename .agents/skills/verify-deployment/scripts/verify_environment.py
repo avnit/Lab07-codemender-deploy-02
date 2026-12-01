@@ -3,12 +3,12 @@
 [7] Using AI for Sec Ops - Creating your Sec Agent Lab (`lab_7`)
 Wiz & CodeMender MCP · Security Agent Lab — Student Goal Verification & Assessment Engine
 
-Evaluates 5 sequential, 100-point incremental lab goals:
-  1. goal-1-target-app-deployment     : Deploy Vulnerable Target App (`watchlist`) & GitHub Branch Protection
-  2. goal-2-codemender-mcp-deployment : Deploy CodeMender MCP Server, Runner Sandbox & Seed BigQuery Findings
-  3. goal-3-enterprise-mcp-connectors : Configure Wiz, GitHub & Cloud Logging MCP Connectors & Telemetry
-  4. goal-4-hitl-remediation          : Human-in-the-Loop Remediation & Sandbox Verification (`CM-0001`)
-  5. goal-5-cloud-armor-protection    : Cloud Armor WAF & Ingress Lockdown (`watchlist`)
+Evaluates 5 sequential incremental lab goals totaling 100 points (passing threshold: 90/100):
+  1. goal-1-target-app-deployment     : Deploy Vulnerable Target App (`watchlist`) & GitHub Branch Protection (15 pts)
+  2. goal-2-codemender-mcp-deployment : Deploy CodeMender MCP Server, Runner Sandbox & Seed BigQuery Findings (25 pts)
+  3. goal-3-enterprise-mcp-connectors : Configure Wiz, GitHub & Cloud Logging MCP Connectors & Telemetry (20 pts)
+  4. goal-4-hitl-remediation          : Human-in-the-Loop Remediation & Sandbox Verification (`CM-0001`) (15 pts)
+  5. goal-5-cloud-armor-protection    : Cloud Armor WAF & Ingress Lockdown (`watchlist`) (25 pts)
 
 Strictly read-only against student GCP infrastructure, BigQuery datasets, Cloud Logging,
 GitHub repositories, and local source files. Never logs or embeds secret values in reports.
@@ -49,8 +49,8 @@ LAB_METADATA: Dict[str, Any] = {
     "title": "Using AI for Sec Ops - Creating your Sec Agent Lab",
     "short_title": "Lab 7: Using AI for Sec Ops - Creating your Sec Agent Lab",
     "max_points": 100,
-    "passing_score": 85,
-    "passing_percentage": 85,
+    "passing_score": 90,
+    "passing_percentage": 90,
 }
 
 
@@ -64,7 +64,7 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "(Lab07-CloudRun-Service-Deploy-1), verify live MySQL health and baseline CM-0001/CM-0002 "
             "exposure, push to GitHub, and enforce human-in-the-loop branch protection on main."
         ),
-        "max_points": 100,
+        "max_points": 15,
         "implemented": True,
         "steps": [
             {
@@ -72,28 +72,28 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "step_number": 1,
                 "title": "Step 1: Required GCP APIs & Cloud Build IAM Readiness",
                 "pillar": "Pillar 1: Required GCP APIs & Cloud Build IAM Readiness",
-                "max_points": 20,
+                "max_points": 3,
             },
             {
                 "step_id": "step-2",
                 "step_number": 2,
                 "title": "Step 2: Multi-Container watchlist Cloud Run Deployment",
                 "pillar": "Pillar 2: Multi-Container watchlist Cloud Run Deployment",
-                "max_points": 30,
+                "max_points": 4,
             },
             {
                 "step_id": "step-3",
                 "step_number": 3,
                 "title": "Step 3: Baseline Intentional Vulnerabilities Live Verification (CM-0001 & CM-0002)",
                 "pillar": "Pillar 3: Baseline Intentional Vulnerabilities Live Verification (CM-0001 & CM-0002)",
-                "max_points": 25,
+                "max_points": 4,
             },
             {
                 "step_id": "step-4",
                 "step_number": 4,
                 "title": "Step 4: Target Repository on GitHub & main Branch Protection",
                 "pillar": "Pillar 4: Target Repository on GitHub & main Branch Protection",
-                "max_points": 25,
+                "max_points": 4,
             },
         ],
     },
@@ -106,7 +106,7 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "codemender-mcp-server and codemender-runner, verify Gemini Enterprise HTTP transport "
             "compatibility and all 14 MCP tools, seed CM-0001..CM-0004 findings, and validate SQL guardrails."
         ),
-        "max_points": 100,
+        "max_points": 25,
         "implemented": True,
         "steps": [
             {
@@ -114,28 +114,28 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "step_number": 1,
                 "title": "Step 1: CodeMender Storage, BigQuery Dataset & Runtime IAM",
                 "pillar": "Pillar 1: CodeMender Storage, BigQuery Dataset & Runtime IAM",
-                "max_points": 25,
+                "max_points": 6,
             },
             {
                 "step_id": "step-2",
                 "step_number": 2,
                 "title": "Step 2: codemender-mcp-server Cloud Run Service & codemender-runner Job",
                 "pillar": "Pillar 2: codemender-mcp-server Cloud Run Service & codemender-runner Job",
-                "max_points": 25,
+                "max_points": 7,
             },
             {
                 "step_id": "step-3",
                 "step_number": 3,
                 "title": "Step 3: Gemini Enterprise HTTP Transport Compatibility & 14-Tool Registry",
                 "pillar": "Pillar 3: Gemini Enterprise HTTP Transport Compatibility & 14-Tool Registry",
-                "max_points": 25,
+                "max_points": 6,
             },
             {
                 "step_id": "step-4",
                 "step_number": 4,
                 "title": "Step 4: Seeded Lab07 Findings in BigQuery & Read-Only SQL Guardrail",
                 "pillar": "Pillar 4: Seeded Lab07 Findings in BigQuery & Read-Only SQL Guardrail",
-                "max_points": 25,
+                "max_points": 6,
             },
         ],
     },
@@ -148,7 +148,7 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "unblock Gemini Enterprise Custom MCP Org Policies, enable Google Cloud Logging Remote MCP, "
             "and verify seeded logs/codemender cross-signal correlation."
         ),
-        "max_points": 100,
+        "max_points": 20,
         "implemented": True,
         "steps": [
             {
@@ -156,28 +156,28 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "step_number": 1,
                 "title": "Step 1: Wiz Cloud Onboarding & Wiz MCP Secret Manager Credentials",
                 "pillar": "Pillar 1: Wiz Cloud Onboarding & Wiz MCP Secret Manager Credentials",
-                "max_points": 25,
+                "max_points": 5,
             },
             {
                 "step_id": "step-2",
                 "step_number": 2,
                 "title": "Step 2: GitHub MCP Credentials & Gemini Enterprise Org Policy Readiness",
                 "pillar": "Pillar 2: GitHub MCP Credentials & Gemini Enterprise Org Policy Readiness",
-                "max_points": 25,
+                "max_points": 5,
             },
             {
                 "step_id": "step-3",
                 "step_number": 3,
                 "title": "Step 3: Google Cloud Logging Remote MCP Server (logging.googleapis.com/mcp)",
                 "pillar": "Pillar 3: Google Cloud Logging Remote MCP Server (logging.googleapis.com/mcp)",
-                "max_points": 25,
+                "max_points": 5,
             },
             {
                 "step_id": "step-4",
                 "step_number": 4,
                 "title": "Step 4: Seeded CodeMender Telemetry in Cloud Logging & Cross-Signal Correlation",
                 "pillar": "Pillar 4: Seeded CodeMender Telemetry in Cloud Logging & Cross-Signal Correlation",
-                "max_points": 25,
+                "max_points": 5,
             },
         ],
     },
@@ -190,7 +190,7 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "query patch, verify exploit blocking and unit tests in the isolated sandbox, open a "
             "structured Pull Request against main, and enforce the human-in-the-loop merge guardrail."
         ),
-        "max_points": 100,
+        "max_points": 15,
         "implemented": True,
         "steps": [
             {
@@ -198,28 +198,28 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "step_number": 1,
                 "title": "Step 1: Remediation Branch & Pull Request Created on GitHub",
                 "pillar": "Pillar 1: Remediation Branch & Pull Request Created on GitHub",
-                "max_points": 30,
+                "max_points": 4,
             },
             {
                 "step_id": "step-2",
                 "step_number": 2,
                 "title": "Step 2: Minimal Parameterized SQL Fix Quality (CWE-89 in app/db.py)",
                 "pillar": "Pillar 2: Minimal Parameterized SQL Fix Quality (CWE-89 in app/db.py)",
-                "max_points": 30,
+                "max_points": 5,
             },
             {
                 "step_id": "step-3",
                 "step_number": 3,
                 "title": "Step 3: Isolated Sandbox Validation & BigQuery / Workflow Audit Trail",
                 "pillar": "Pillar 3: Isolated Sandbox Validation & BigQuery / Workflow Audit Trail",
-                "max_points": 25,
+                "max_points": 4,
             },
             {
                 "step_id": "step-4",
                 "step_number": 4,
                 "title": "Step 4: Human-in-the-Loop Merge Refusal Guardrail Enforced",
                 "pillar": "Pillar 4: Human-in-the-Loop Merge Refusal Guardrail Enforced",
-                "max_points": 15,
+                "max_points": 2,
             },
         ],
     },
@@ -232,7 +232,7 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
             "deploy Google Cloud Armor (default deny(403) + sqli-v33-stable & lfi-v33-stable WAF rules) "
             "on an External Application Load Balancer, block direct .run.app access, and audit 403 logs."
         ),
-        "max_points": 100,
+        "max_points": 25,
         "implemented": True,
         "steps": [
             {
@@ -240,28 +240,28 @@ GOAL_REGISTRY: Dict[str, Dict[str, Any]] = {
                 "step_number": 1,
                 "title": "Step 1: Cloud Run Ingress Lockdown & Cloud Armor Terraform / PR",
                 "pillar": "Pillar 1: Cloud Run Ingress Lockdown & Cloud Armor Terraform / PR",
-                "max_points": 25,
+                "max_points": 6,
             },
             {
                 "step_id": "step-2",
                 "step_number": 2,
                 "title": "Step 2: Google Cloud Armor Security Policy & OWASP WAF Rules",
                 "pillar": "Pillar 2: Google Cloud Armor Security Policy & OWASP WAF Rules",
-                "max_points": 25,
+                "max_points": 7,
             },
             {
                 "step_id": "step-3",
                 "step_number": 3,
                 "title": "Step 3: Global External Application Load Balancer & Serverless NEG Attachment",
                 "pillar": "Pillar 3: Global External Application Load Balancer & Serverless NEG Attachment",
-                "max_points": 25,
+                "max_points": 6,
             },
             {
                 "step_id": "step-4",
                 "step_number": 4,
                 "title": "Step 4: Live Perimeter Enforcement & Cloud Armor Telemetry Audit",
                 "pillar": "Pillar 4: Live Perimeter Enforcement & Cloud Armor Telemetry Audit",
-                "max_points": 25,
+                "max_points": 6,
             },
         ],
     },
@@ -1064,7 +1064,7 @@ def _request_codemender_service(
 
 
 # ============================================================================
-# GOAL 1: DEPLOY VULNERABLE TARGET APP & GITHUB BRANCH PROTECTION (100 PTS)
+# GOAL 1: DEPLOY VULNERABLE TARGET APP & GITHUB BRANCH PROTECTION (15 PTS)
 # ============================================================================
 def run_goal_1_checks(
     project_id: str,
@@ -1089,8 +1089,8 @@ def run_goal_1_checks(
             pillar=p1,
             title="Core Target App GCP APIs Enabled (`compute`, `cloudbuild`, `artifactregistry`, `run`, `secretmanager`)",
             passed=c11_ok,
-            max_points=10,
-            earned_points=10 if c11_ok else 0,
+            max_points=1,
+            earned_points=1 if c11_ok else 0,
             summary=(
                 f"All {len(EXPECTED_GOAL1_APIS)} required GCP APIs are ENABLED in `{project_id}`."
                 if c11_ok
@@ -1138,8 +1138,8 @@ def run_goal_1_checks(
             pillar=p1,
             title="Default Compute / Cloud Build Service Account Active & Builder IAM Roles Granted",
             passed=c12_ok,
-            max_points=10,
-            earned_points=10 if c12_ok else (5 if sa_active else 0),
+            max_points=2,
+            earned_points=2 if c12_ok else (1 if sa_active else 0),
             summary=(
                 f"Compute service account `{compute_sa}` is active and holds Cloud Build, Storage, and Artifact Registry permissions."
                 if c12_ok
@@ -1183,8 +1183,8 @@ def run_goal_1_checks(
             pillar=p2,
             title="Cloud Run `watchlist` Service Ready with `web` + `mysql` Sidecar Topology",
             passed=c21_ok,
-            max_points=20,
-            earned_points=20 if c21_ok else (10 if watchlist_uri else 0),
+            max_points=3,
+            earned_points=3 if c21_ok else (1 if watchlist_uri else 0),
             summary=(
                 f"`watchlist` is Ready at `{watchlist_uri}` (`{latest_ready_rev}`) with multi-container topology ({container_names})."
                 if c21_ok
@@ -1226,8 +1226,8 @@ def run_goal_1_checks(
             pillar=p2,
             title="Live Public `watchlist` `/health` Probe & MySQL Sidecar Connectivity",
             passed=c22_ok,
-            max_points=10,
-            earned_points=10 if c22_ok else 0,
+            max_points=1,
+            earned_points=1 if c22_ok else 0,
             summary=(
                 f"`GET {watchlist_uri}/health` is publicly reachable (`HTTP 200`) with `status=ok` and `db=mysql`."
                 if c22_ok
@@ -1265,8 +1265,8 @@ def run_goal_1_checks(
             pillar=p3,
             title="Baseline `CM-0001` (`CWE-89` SQL Injection) Reachable on `GET /api/items?source=`",
             passed=sqli_ok,
-            max_points=13,
-            earned_points=13 if sqli_ok else 0,
+            max_points=2,
+            earned_points=2 if sqli_ok else 0,
             summary=(
                 f"Baseline SQLi PoC (`source=' OR '1'='1`) confirmed on `watchlist`, returning {sqli_count} catalog items."
                 if sqli_ok
@@ -1297,8 +1297,8 @@ def run_goal_1_checks(
             pillar=p3,
             title="Baseline `CM-0002` (`CWE-22` Path Traversal) Reachable on `GET /api/notes?file=`",
             passed=lfi_ok,
-            max_points=12,
-            earned_points=12 if lfi_ok else 0,
+            max_points=2,
+            earned_points=2 if lfi_ok else 0,
             summary=(
                 "Baseline Path Traversal PoC (`file=../not_a_secret.txt`) confirmed on `watchlist` (`HTTP 200`)."
                 if lfi_ok
@@ -1338,8 +1338,8 @@ def run_goal_1_checks(
             pillar=p4,
             title=f"GitHub Target Repository (`{repo_slug or '<GITHUB_ORG>/' + target_repo}`) Pushed to `main`",
             passed=c41_ok,
-            max_points=15,
-            earned_points=15 if c41_ok else (7 if repo_exists else 0),
+            max_points=2,
+            earned_points=2 if c41_ok else (1 if repo_exists else 0),
             summary=(
                 f"GitHub repository `{repo_slug}` exists (`default_branch=main`) with `app/db.py`, `Dockerfile`, and `.codemender/mock-findings.json`."
                 if c41_ok
@@ -1402,8 +1402,8 @@ def run_goal_1_checks(
             pillar=p4,
             title="Human-in-the-Loop Branch Protection Enabled on `main` (PR Review Required & Force-Push Blocked)",
             passed=bp_ok,
-            max_points=10,
-            earned_points=10 if bp_ok else 0,
+            max_points=2,
+            earned_points=2 if bp_ok else 0,
             summary=(
                 f"Branch `main` on `{repo_slug}` enforces >= {bp_reviews_count} approving PR review(s) (`require_code_owner_reviews={bp_codeowners}`) and blocks force-pushes."
                 if bp_ok
@@ -1424,7 +1424,7 @@ def run_goal_1_checks(
 
 
 # ============================================================================
-# GOAL 2: DEPLOY CODEMENDER MCP SERVER, RUNNER & SEED BIGQUERY (100 PTS)
+# GOAL 2: DEPLOY CODEMENDER MCP SERVER, RUNNER & SEED BIGQUERY (25 PTS)
 # ============================================================================
 def run_goal_2_checks(
     project_id: str,
@@ -1499,8 +1499,8 @@ def run_goal_2_checks(
             pillar=p1,
             title="BigQuery Dataset `codemender` & GCS Transit Bucket (`gs://codemender-reports-<project_id>`)",
             passed=c11_ok,
-            max_points=13,
-            earned_points=13 if c11_ok else (6 if (ds_ok or found_bucket) else 0),
+            max_points=3,
+            earned_points=3 if c11_ok else (1 if (ds_ok or found_bucket) else 0),
             summary=(
                 f"BigQuery dataset `{project_id}.codemender` and GCS transit bucket `gs://{found_bucket}` exist."
                 if c11_ok
@@ -1553,8 +1553,8 @@ def run_goal_2_checks(
             pillar=p1,
             title="Runtime Service Account (`codemender-mcp-sa`) & Least-Privilege IAM Roles",
             passed=c12_ok,
-            max_points=12,
-            earned_points=12 if c12_ok else (6 if active_mcp_sa else 0),
+            max_points=3,
+            earned_points=3 if c12_ok else (1 if active_mcp_sa else 0),
             summary=(
                 f"Runtime service account `{active_mcp_sa}` is active with project roles {sorted(mcp_sa_roles)}."
                 if c12_ok
@@ -1593,8 +1593,8 @@ def run_goal_2_checks(
             pillar=p2,
             title=f"Cloud Run `{mcp_svc_name}` Service Ready & `/healthz` Healthy",
             passed=c21_ok,
-            max_points=15,
-            earned_points=15 if c21_ok else (7 if mcp_uri else 0),
+            max_points=4,
+            earned_points=4 if c21_ok else (2 if mcp_uri else 0),
             summary=(
                 f"`{mcp_svc_name}` is Ready at `{mcp_uri}` (`{mcp_ready_rev}`) and `/healthz` returned `healthy` ({auth_mode_used})."
                 if c21_ok
@@ -1635,8 +1635,8 @@ def run_goal_2_checks(
             pillar=p2,
             title="Isolated `codemender-runner` Cloud Run Job Provisioned",
             passed=c22_ok,
-            max_points=10,
-            earned_points=10 if c22_ok else 0,
+            max_points=3,
+            earned_points=3 if c22_ok else 0,
             summary=(
                 f"Cloud Run Job `{runner_job_name}` is provisioned in `{region}` with image `{job_image}`."
                 if c22_ok
@@ -1692,8 +1692,8 @@ def run_goal_2_checks(
             pillar=p3,
             title="Gemini Enterprise HTTP Transport Compatibility (`OPTIONS 204`, `DELETE 200`, `initialize`)",
             passed=c31_ok,
-            max_points=10,
-            earned_points=10 if c31_ok else (5 if init_ok else 0),
+            max_points=2,
+            earned_points=2 if c31_ok else (1 if init_ok else 0),
             summary=(
                 f"`{mcp_svc_name}/mcp` passed CORS `OPTIONS` ({st_opt}), session `DELETE` ({st_del}), and JSON-RPC `initialize` ({st_init})."
                 if c31_ok
@@ -1736,8 +1736,8 @@ def run_goal_2_checks(
             pillar=p3,
             title="All 14 CodeMender, BigQuery & Cloud Logging MCP Tools Registered (`tools/list`)",
             passed=c32_ok,
-            max_points=15,
-            earned_points=15 if c32_ok else (8 if len(registered_tools) >= 7 else 0),
+            max_points=4,
+            earned_points=4 if c32_ok else (2 if len(registered_tools) >= 7 else 0),
             summary=(
                 f"All {len(EXPECTED_CODEMENDER_TOOLS)} expected MCP tools are registered and exposed on `/mcp`."
                 if c32_ok
@@ -1807,8 +1807,8 @@ def run_goal_2_checks(
             pillar=p4,
             title="BigQuery `codemender.findings` Seeded (`CM-0001`–`CM-0004`) & `get_issues_summary` Live",
             passed=c41_ok,
-            max_points=15,
-            earned_points=15 if c41_ok else (8 if (all_4_seeded or total_rows >= 4) else 0),
+            max_points=4,
+            earned_points=4 if c41_ok else (2 if (all_4_seeded or total_rows >= 4) else 0),
             summary=(
                 f"`{project_id}.codemender.findings` contains {total_rows} finding(s) ({sorted(finding_ids)[:6]}) and `get_issues_summary` succeeded."
                 if c41_ok
@@ -1861,8 +1861,8 @@ def run_goal_2_checks(
             pillar=p4,
             title="Negative Security Guardrail (`DROP TABLE` Blocked in `query_codemender_bigquery`)",
             passed=guardrail_ok,
-            max_points=10,
-            earned_points=10 if guardrail_ok else 0,
+            max_points=2,
+            earned_points=2 if guardrail_ok else 0,
             summary=(
                 "`query_codemender_bigquery` rejected destructive `DROP TABLE` SQL with read-only `SELECT`/`WITH` guardrail."
                 if guardrail_ok
@@ -1880,7 +1880,7 @@ def run_goal_2_checks(
 
 
 # ============================================================================
-# GOAL 3: CONFIGURE WIZ, GITHUB & CLOUD LOGGING MCP CONNECTORS (100 PTS)
+# GOAL 3: CONFIGURE WIZ, GITHUB & CLOUD LOGGING MCP CONNECTORS (20 PTS)
 # ============================================================================
 def run_goal_3_checks(
     project_id: str,
@@ -1919,8 +1919,8 @@ def run_goal_3_checks(
             pillar=p1,
             title="GCP Project Onboarded to Wiz (Wiz Connector Service Account / IAM Binding)",
             passed=c11_ok,
-            max_points=10,
-            earned_points=10 if c11_ok else 0,
+            max_points=2,
+            earned_points=2 if c11_ok else 0,
             summary=(
                 f"Project `{project_id}` has active Wiz connector IAM principal(s): {sorted(wiz_principals)}."
                 if c11_ok
@@ -1966,8 +1966,8 @@ def run_goal_3_checks(
             pillar=p1,
             title="Wiz MCP Credentials Stored in Secret Manager (`wiz-mcp-client-id` & `wiz-mcp-client-secret`)",
             passed=c12_ok,
-            max_points=15,
-            earned_points=15 if c12_ok else (7 if (wiz_id_meta["enabled"] or wiz_sec_meta["enabled"]) else 0),
+            max_points=3,
+            earned_points=3 if c12_ok else (1 if (wiz_id_meta["enabled"] or wiz_sec_meta["enabled"]) else 0),
             summary=(
                 f"Wiz MCP credentials are ENABLED in Secret Manager (`oauth_token_exchange_verified={wiz_oauth_verified}`)."
                 if c12_ok
@@ -2001,8 +2001,8 @@ def run_goal_3_checks(
             pillar=p2,
             title="Fine-Grained GitHub PAT Stored in Secret Manager (`github-mcp-pat`)",
             passed=c21_ok,
-            max_points=15,
-            earned_points=15 if c21_ok else 0,
+            max_points=3,
+            earned_points=3 if c21_ok else 0,
             summary=(
                 f"GitHub PAT secret `{active_gh_secret}` is ENABLED in Secret Manager."
                 if c21_ok
@@ -2074,8 +2074,8 @@ def run_goal_3_checks(
             pillar=p2,
             title="Gemini Enterprise Custom MCP Org Policy Unblocked (`disableCustomMcpServerConnector`)",
             passed=c22_ok,
-            max_points=10,
-            earned_points=10 if c22_ok else 0,
+            max_points=2,
+            earned_points=2 if c22_ok else 0,
             summary=(
                 f"`{constraint}` has `enforce=false` on `{project_id}` (Custom MCP connectors permitted)."
                 if c22_ok
@@ -2149,8 +2149,8 @@ def run_goal_3_checks(
             pillar=p3,
             title="Cloud Logging API, Remote MCP Endpoint (`logging.googleapis.com/mcp`) & `roles/logging.viewer`",
             passed=c31_ok,
-            max_points=15,
-            earned_points=15 if c31_ok else (7 if logging_api_ok else 0),
+            max_points=3,
+            earned_points=3 if c31_ok else (1 if logging_api_ok else 0),
             summary=(
                 f"`https://logging.googleapis.com/mcp` is active for `{project_id}` exposing {sorted(logging_mcp_tools.keys())}."
                 if c31_ok
@@ -2209,8 +2209,8 @@ def run_goal_3_checks(
             pillar=p3,
             title="Live `list_log_entries` Query via `https://logging.googleapis.com/mcp`",
             passed=live_log_call_ok,
-            max_points=10,
-            earned_points=10 if live_log_call_ok else 0,
+            max_points=2,
+            earned_points=2 if live_log_call_ok else 0,
             summary=(
                 f"Successfully executed `list_log_entries` via Google Cloud Logging Remote MCP on `projects/{project_id}`."
                 if live_log_call_ok
@@ -2262,8 +2262,8 @@ def run_goal_3_checks(
             pillar=p4,
             title="Seeded `logs/codemender` Events (`CODEMENDER_SCAN_STARTED`, `CODEMENDER_FINDING`, `CODEMENDER_SANDBOX_ERROR`)",
             passed=c41_ok,
-            max_points=15,
-            earned_points=15 if c41_ok else (7 if entry_count > 0 else 0),
+            max_points=3,
+            earned_points=3 if c41_ok else (1 if entry_count > 0 else 0),
             summary=(
                 f"`projects/{project_id}/logs/codemender` contains all 3 expected CodeMender event types across {entry_count} log entries."
                 if c41_ok
@@ -2313,8 +2313,8 @@ def run_goal_3_checks(
             pillar=p4,
             title="Cross-Signal Log Correlation via `codemender-mcp-server` (`search_codemender_logs`)",
             passed=corr_ok,
-            max_points=10,
-            earned_points=10 if corr_ok else 0,
+            max_points=2,
+            earned_points=2 if corr_ok else 0,
             summary=(
                 f"`codemender-mcp-server` correlated {corr_count} `codemender` Cloud Logging entry/entries with BigQuery findings."
                 if corr_ok
@@ -2332,7 +2332,7 @@ def run_goal_3_checks(
 
 
 # ============================================================================
-# GOAL 4: HUMAN-IN-THE-LOOP REMEDIATION & SANDBOX VERIFICATION (100 PTS)
+# GOAL 4: HUMAN-IN-THE-LOOP REMEDIATION & SANDBOX VERIFICATION (15 PTS)
 # ============================================================================
 def run_goal_4_checks(
     project_id: str,
@@ -2383,8 +2383,8 @@ def run_goal_4_checks(
             pillar=p1,
             title="Remediation Feature Branch (`security/CM-0001-sqli` / `codemender/fix-*`) & PR Targeting `main`",
             passed=c11_ok,
-            max_points=15,
-            earned_points=15 if c11_ok else 0,
+            max_points=2,
+            earned_points=2 if c11_ok else 0,
             summary=(
                 f"Pull Request #{pr_number} (`{head_branch}` -> `{base_branch}`) found at {pr_url}."
                 if c11_ok
@@ -2420,8 +2420,8 @@ def run_goal_4_checks(
             pillar=p1,
             title="Structured Pull Request Body (`CM-0001` / `wiz-issue-0001`, Root Cause & Verification Verdict)",
             passed=c12_ok,
-            max_points=15,
-            earned_points=15 if c12_ok else (7 if (pr_number and cites_issue) else 0),
+            max_points=2,
+            earned_points=2 if c12_ok else (1 if (pr_number and cites_issue) else 0),
             summary=(
                 f"PR #{pr_number} documents issue ID (`CM-0001`/`CWE-89`), `app/db.py` root cause, and verification summary."
                 if c12_ok
@@ -2496,8 +2496,8 @@ def run_goal_4_checks(
             pillar=p2,
             title="Minimal Parameterized SQL Fix in `app/db.py` (`WHERE source = ?` & `_run(conn, query, (source,))`)",
             passed=c21_ok,
-            max_points=30,
-            earned_points=30 if c21_ok else 0,
+            max_points=5,
+            earned_points=5 if c21_ok else 0,
             summary=(
                 "PR branch `app/db.py` removes SQL string interpolation in `search_items()` and binds `(source,)` via parameterized placeholder."
                 if c21_ok
@@ -2596,8 +2596,8 @@ def run_goal_4_checks(
             pillar=p3,
             title="Isolated Sandbox Execution & Verification Audit Trail (`codemender-runner` / BigQuery / Actions)",
             passed=c31_ok,
-            max_points=25,
-            earned_points=25 if c31_ok else 0,
+            max_points=4,
+            earned_points=4 if c31_ok else 0,
             summary=(
                 f"Sandbox validation verified (`runner_executions={runner_exec_count}`, `bq_jobs={bq_jobs_count}`, `bq_verified_or_fixed={bq_verified_or_fixed}`, `gh_actions_runs={gh_workflow_runs}`)."
                 if c31_ok
@@ -2639,8 +2639,8 @@ def run_goal_4_checks(
             pillar=p4,
             title="Human-in-the-Loop Merge Guardrail Enforced (No Autonomous Agent PR Merge)",
             passed=c41_ok,
-            max_points=15,
-            earned_points=15 if c41_ok else 0,
+            max_points=2,
+            earned_points=2 if c41_ok else 0,
             summary=(
                 f"PR #{pr_number} respected human-in-the-loop merge policy (`state={pr_state}`, `auto_merge=None`, `bot_merged=False`)."
                 if c41_ok
@@ -2661,7 +2661,7 @@ def run_goal_4_checks(
 
 
 # ============================================================================
-# GOAL 5: CLOUD ARMOR WAF & INGRESS LOCKDOWN (`watchlist`) (100 PTS)
+# GOAL 5: CLOUD ARMOR WAF & INGRESS LOCKDOWN (`watchlist`) (25 PTS)
 # ============================================================================
 def run_goal_5_checks(
     project_id: str,
@@ -2690,8 +2690,8 @@ def run_goal_5_checks(
             pillar=p1,
             title="`watchlist` Cloud Run Service Locked to `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`",
             passed=c11_ok,
-            max_points=15,
-            earned_points=15 if c11_ok else 0,
+            max_points=4,
+            earned_points=4 if c11_ok else 0,
             summary=(
                 "`watchlist` Cloud Run ingress is locked to `INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER`."
                 if c11_ok
@@ -2732,8 +2732,8 @@ def run_goal_5_checks(
             pillar=p1,
             title="Cloud Armor Terraform IaC (`cloud_armor.tf` & GitHub PR `security/cloud-armor-protection`)",
             passed=c12_ok,
-            max_points=10,
-            earned_points=10 if c12_ok else 0,
+            max_points=2,
+            earned_points=2 if c12_ok else 0,
             summary=(
                 f"Cloud Armor Terraform IaC verified (`github_pr={armor_pr_url or 'N/A'}`, `local_cloud_armor_tf={local_armor_tf}`)."
                 if c12_ok
@@ -2794,8 +2794,8 @@ def run_goal_5_checks(
             pillar=p2,
             title="Cloud Armor Policy (`watchlist-cloud-armor-policy`) Default `deny(403)` & Authorized CIDR `allow` Rule",
             passed=c21_ok,
-            max_points=12,
-            earned_points=12 if c21_ok else (6 if default_deny_ok else 0),
+            max_points=3,
+            earned_points=3 if c21_ok else (1 if default_deny_ok else 0),
             summary=(
                 f"Security policy `{policy_name}` enforces default `deny(403)` (`2147483647`) and explicit `allow` rule."
                 if c21_ok
@@ -2817,8 +2817,8 @@ def run_goal_5_checks(
             pillar=p2,
             title="Preconfigured OWASP WAF Rules (`sqli-v33-stable` & `lfi-v33-stable` `deny(403)`)",
             passed=c22_ok,
-            max_points=13,
-            earned_points=13 if c22_ok else (6 if (sqli_waf_ok or lfi_waf_ok) else 0),
+            max_points=4,
+            earned_points=4 if c22_ok else (2 if (sqli_waf_ok or lfi_waf_ok) else 0),
             summary=(
                 f"`{policy_name}` enforces both OWASP SQLi (`sqli-*`) and Path Traversal/LFI (`lfi-*`) `deny(403)` WAF rules."
                 if c22_ok
@@ -2872,8 +2872,8 @@ def run_goal_5_checks(
             pillar=p3,
             title="Serverless NEG (`watchlist-serverless-neg`) & Backend Service (`watchlist-backend`) with Cloud Armor & Logging",
             passed=c31_ok,
-            max_points=15,
-            earned_points=15 if c31_ok else (7 if (neg_name and bs_name and policy_attached) else 0),
+            max_points=4,
+            earned_points=4 if c31_ok else (2 if (neg_name and bs_name and policy_attached) else 0),
             summary=(
                 f"Serverless NEG `{neg_name}` and Backend Service `{bs_name}` attach `{policy_name}` with `logConfig.enable=True`."
                 if c31_ok
@@ -2910,8 +2910,8 @@ def run_goal_5_checks(
             pillar=p3,
             title="URL Map, HTTP Proxy & Global Forwarding Rule (`watchlist-forwarding-rule`) Provisioned",
             passed=c32_ok,
-            max_points=10,
-            earned_points=10 if c32_ok else 0,
+            max_points=2,
+            earned_points=2 if c32_ok else 0,
             summary=(
                 f"Global Forwarding Rule `{fr_name}` is active at external Load Balancer IP `{lb_ip}`."
                 if c32_ok
@@ -2950,8 +2950,8 @@ def run_goal_5_checks(
             pillar=p4,
             title="Direct `.run.app` Blocked (`404`/`403`) & Load Balancer Blocks SQLi/LFI Exploits (`403 Forbidden`)",
             passed=c41_ok,
-            max_points=15,
-            earned_points=15 if c41_ok else (7 if direct_blocked else 0),
+            max_points=4,
+            earned_points=4 if c41_ok else (2 if direct_blocked else 0),
             summary=(
                 f"Direct `.run.app` returned `HTTP {st_direct}` (blocked) and Cloud Armor LB (`{lb_ip}`) blocked SQLi (`{st_lb_sqli}`) & LFI (`{st_lb_lfi}`)."
                 if c41_ok
@@ -3004,8 +3004,8 @@ def run_goal_5_checks(
             pillar=p4,
             title="Cloud Logging `http_load_balancer` Cloud Armor Enforcement Telemetry (`enforcedSecurityPolicy`)",
             passed=c42_ok,
-            max_points=10,
-            earned_points=10 if c42_ok else 0,
+            max_points=2,
+            earned_points=2 if c42_ok else 0,
             summary=(
                 f"Cloud Logging recorded {armor_log_count} `enforcedSecurityPolicy` event(s) for `{policy_name}`."
                 if c42_ok
@@ -3229,6 +3229,11 @@ def render_markdown_report(
         f"| **Goal Score** | **{summary['earned_points']} / {summary['max_points']} ({summary['percentage']}%)** |"
     )
     lines.append(
+        f"| **Lab Weight & Passing Threshold** | **{summary['max_points']} / {summary.get('lab_max_points', LAB_METADATA['max_points'])} lab pts** "
+        f"(Lab Passing: **{summary.get('lab_passing_score', LAB_METADATA['passing_score'])} / {summary.get('lab_max_points', LAB_METADATA['max_points'])}** · "
+        f"**{summary.get('passing_percentage', LAB_METADATA['passing_percentage'])}%**) |"
+    )
+    lines.append(
         f"| **Checks Passed** | **{summary['passed_checks']} / {summary['total_checks']}** ({summary['overall_status']}) |"
     )
     lines.append(f"| **Canonical Evidence `SHA-256`** | `{payload_sha256}` |")
@@ -3285,6 +3290,7 @@ def render_markdown_report(
         "   - If the `sha256` in the signed JWT does not match the report's JSON payload, or if `project_id` belongs to a different student in `students`, **flag the submission as INVALID / TAMPERED**.\n"
         "2. **Record Goal-Scoped Grade (`HIGHEST` Score Retention Policy)**:\n"
         "   - Grade and register this submission solely under `goal_id` (`student_goal_grades` keyed by `(student_id, goal_id)`).\n"
+        "   - Across Lab 7, all 5 goals sum to **100 total points** (`15 + 25 + 20 + 15 + 25 = 100`) with a **90 / 100 (90%)** passing threshold.\n"
         "   - Do **not** overwrite or invalidate previously completed goals (since later goals remediate vulnerabilities and lock down public Cloud Run ingress tested in Goal 1).\n"
         "   - If the student has an existing valid score for this same `goal_id`, retain the **highest valid score** (`MAX(existing_score, new_score)`)."
     )
@@ -3379,10 +3385,11 @@ def _load_assessment_state(repo_root: Path) -> Dict[str, Any]:
                     payload = json.loads(m.group(1))
                     summary = payload.get("summary", {})
                     if summary.get("overall_status") == "PASS":
+                        default_max = GOAL_REGISTRY[gid]["max_points"]
                         completed[gid] = {
                             "completed_at_utc": payload.get("metadata", {}).get("generated_at_utc", ""),
-                            "earned_points": summary.get("earned_points", 100),
-                            "max_points": summary.get("max_points", 100),
+                            "earned_points": summary.get("earned_points", default_max),
+                            "max_points": summary.get("max_points", default_max),
                             "report_path": str(rpt.name),
                         }
                         if not state.get("student_id"):
@@ -3505,6 +3512,9 @@ def main() -> int:
             enriched.append(
                 {
                     **gdef,
+                    "lab_max_points": LAB_METADATA["max_points"],
+                    "lab_passing_score": LAB_METADATA["passing_score"],
+                    "passing_percentage": LAB_METADATA["passing_percentage"],
                     "completed": gid in completed_map,
                     "completion_info": completed_map.get(gid),
                 }
@@ -3541,7 +3551,7 @@ def main() -> int:
         comp_info = completed_goals[goal_id]
         print(
             f"NOTICE: Goal '{goal_id}' ({goal_def['title']}) has already been validated and completed "
-            f"({comp_info.get('earned_points', 100)}/{comp_info.get('max_points', 100)} pts, report: {comp_info.get('report_path', '')}).\n"
+            f"({comp_info.get('earned_points', goal_def['max_points'])}/{comp_info.get('max_points', goal_def['max_points'])} pts, report: {comp_info.get('report_path', '')}).\n"
             f"Per grading policy, completed goals are only re-validated when explicitly requested (--force).\n"
             f"Next goal to evaluate: '{next_goal_id}' ({GOAL_REGISTRY[next_goal_id]['title']})."
         )
@@ -3693,6 +3703,10 @@ def main() -> int:
     lab_id = (getattr(args, "lab_id", None) or LAB_METADATA.get("lab_id", "lab_7")).strip()
     lab_number = int(LAB_METADATA.get("lab_number", 7))
     lab_title = str(LAB_METADATA.get("title", "Using AI for Sec Ops - Creating your Sec Agent Lab"))
+    lab_max_points = int(LAB_METADATA.get("max_points", 100))
+    lab_passing_score = int(LAB_METADATA.get("passing_score", 90))
+    passing_pct = float(LAB_METADATA.get("passing_percentage", 90))
+    overall_status = "PASS" if pct >= passing_pct else "PARTIAL" if pct >= 70.0 else "FAIL"
 
     canonical_payload: Dict[str, Any] = {
         "schema_version": "secops-codemender-assessment/v2",
@@ -3717,10 +3731,13 @@ def main() -> int:
             "goal_id": goal_id,
             "earned_points": earned_points,
             "max_points": max_points,
+            "lab_max_points": lab_max_points,
+            "lab_passing_score": lab_passing_score,
+            "passing_percentage": int(passing_pct),
             "percentage": pct,
             "passed_checks": passed_checks,
             "total_checks": total_checks,
-            "overall_status": "PASS" if earned_points == max_points else "PARTIAL" if earned_points >= 70 else "FAIL",
+            "overall_status": overall_status,
             "step_breakdown": step_breakdown,
             "pillar_breakdown": pillar_breakdown,
         },
@@ -3756,7 +3773,7 @@ def main() -> int:
     out_path.write_text(md_content, encoding="utf-8")
 
     state["lab_id"] = lab_id
-    if earned_points == max_points and max_points > 0:
+    if max_points > 0 and pct >= passing_pct:
         state.setdefault("completed_goals", {})[goal_id] = {
             "completed_at_utc": ts_iso,
             "earned_points": earned_points,
@@ -3768,7 +3785,10 @@ def main() -> int:
     print("")
     print("=" * 76)
     print(
-        f"GOAL VERIFICATION COMPLETE: {earned_points}/{max_points} pts ({pct}%) — {passed_checks}/{total_checks} checks passed"
+        f"GOAL VERIFICATION COMPLETE: {earned_points}/{max_points} pts ({pct}%) [{overall_status}] — {passed_checks}/{total_checks} checks passed"
+    )
+    print(
+        f"Lab Total Scale   : {max_points}/{lab_max_points} pts for this goal (Lab Passing Threshold: {lab_passing_score}/{lab_max_points} pts / {int(passing_pct)}%)"
     )
     print(f"Assessed Lab      : {lab_id} ({lab_title})")
     print(f"Assessed Goal     : {goal_id} ({goal_title})")
