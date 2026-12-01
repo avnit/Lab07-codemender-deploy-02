@@ -91,6 +91,14 @@ class Settings(BaseSettings):
         default=int(os.getenv("PORT", "8080")),
         description="Port for Cloud Run (Cloud Run sets the PORT env var)."
     )
+    cm_mcp_auth_token: Optional[str] = Field(
+        default_factory=lambda: (os.getenv("CM_MCP_AUTH_TOKEN") or "").strip() or None,
+        description="Optional static bearer token required on MCP HTTP requests."
+    )
+    cors_allowed_origins: str = Field(
+        default_factory=lambda: os.getenv("CORS_ALLOWED_ORIGINS", "*"),
+        description="Comma-separated allowed CORS origins (default '*', no credentials)."
+    )
     
     # Query limits
     default_query_limit: int = Field(default=25, description="Default row limit for queries.")
