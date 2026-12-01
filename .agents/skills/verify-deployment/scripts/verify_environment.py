@@ -956,6 +956,7 @@ def make_check(
     earned_points: int,
     summary: str,
     evidence: Dict[str, Any],
+    status_override: Optional[str] = None,
 ) -> Dict[str, Any]:
     step_num = check_id.split(".")[0] if "." in check_id else "1"
     step_id = f"step-{step_num}"
@@ -966,7 +967,7 @@ def make_check(
         "step": step_title,
         "pillar": pillar,
         "title": title,
-        "status": "PASS" if passed else "FAIL",
+        "status": status_override if status_override else ("PASS" if passed else "FAIL"),
         "passed": bool(passed),
         "max_points": max_points,
         "earned_points": earned_points if passed else max(0, earned_points),
@@ -1541,10 +1542,35 @@ def run_goal_2_checks(
         if active_mcp_sa and f"serviceAccount:{active_mcp_sa}" in members:
             mcp_sa_roles.add(role)
 
-    bq_role_ok = bool(
-        {"roles/bigquery.dataEditor", "roles/bigquery.dataViewer", "roles/bigquery.admin", "roles/bigquery.user"}
-        & mcp_sa_roles
-    ) and bool({"roles/bigquery.jobUser", "roles/bigquery.admin", "roles/bigquery.user"} & mcp_sa_roles)
+    dataset_iam_roles: Set[str] = set()
+    if ds_ok and active_mcp_sa:
+        expected_sa_lower = active_mcp_sa.lower()
+        expected_member_lower = f"serviceaccount:{expected_sa_lower}"
+        for entry in data_ds.get("access") or []:
+            if not isinstance(entry, dict):
+                continue
+            ube = str(entry.get("userByEmail", "")).strip().lower()
+            iam_m = str(entry.get("iamMember", "")).strip().lower()
+            role_val = str(entry.get("role", "")).strip()
+            if role_val and (ube == expected_sa_lower or iam_m == expected_member_lower):
+                dataset_iam_roles.add(role_val)
+
+    all_bq_roles = mcp_sa_roles | dataset_iam_roles
+    bq_data_roles = {
+        "WRITER",
+        "OWNER",
+        "READER",
+        "roles/bigquery.dataEditor",
+        "roles/bigquery.dataViewer",
+        "roles/bigquery.admin",
+        "roles/bigquery.user",
+    }
+    bq_job_roles = {
+        "roles/bigquery.jobUser",
+        "roles/bigquery.admin",
+        "roles/bigquery.user",
+    }
+    bq_role_ok = bool(bq_data_roles & all_bq_roles) and bool(bq_job_roles & all_bq_roles)
     log_role_ok = bool({"roles/logging.viewer", "roles/logging.privateLogViewer", "roles/editor"} & mcp_sa_roles)
     c12_ok = bool(active_mcp_sa) and (bq_role_ok or len(mcp_sa_roles) >= 1)
     checks.append(
@@ -1556,13 +1582,14 @@ def run_goal_2_checks(
             max_points=12,
             earned_points=12 if c12_ok else (6 if active_mcp_sa else 0),
             summary=(
-                f"Runtime service account `{active_mcp_sa}` is active with project roles {sorted(mcp_sa_roles)}."
+                f"Runtime service account `{active_mcp_sa}` is active with project roles {sorted(mcp_sa_roles)} and dataset roles {sorted(dataset_iam_roles)}."
                 if c12_ok
-                else f"Runtime SA `{active_mcp_sa or 'missing'}` active={bool(active_mcp_sa)}, project_roles={sorted(mcp_sa_roles)}."
+                else f"Runtime SA `{active_mcp_sa or 'missing'}` active={bool(active_mcp_sa)}, project_roles={sorted(mcp_sa_roles)}, dataset_roles={sorted(dataset_iam_roles)}."
             ),
             evidence={
                 "runtime_service_account": active_mcp_sa,
                 "project_iam_roles": sorted(mcp_sa_roles),
+                "dataset_iam_roles": sorted(dataset_iam_roles),
                 "bigquery_roles_verified": bq_role_ok,
                 "logging_viewer_verified": log_role_ok,
             },
@@ -1890,8 +1917,8 @@ def run_goal_3_checks(
 ) -> List[Dict[str, Any]]:
     checks: List[Dict[str, Any]] = []
 
-    # --- Step 1 (25 pts): Wiz Cloud Onboarding & Wiz MCP Secret Manager Credentials ---
-    print("[2/6] Checking Goal 3 / Step 1: Wiz Cloud Onboarding & Wiz MCP Secret Manager Credentials...")
+    # --- Step 1 (25 pts when Wiz configured; skipped 0 pts + Pillars 2-4 reweighted 33/33/34 otherwise) ---
+    print("[2/6] Checking Goal 3 / Step 1: Wiz Cloud Onboarding & Wiz MCP Secret Manager Credentials (optional)...")
     p1 = "Pillar 1: Wiz Cloud Onboarding & Wiz MCP Secret Manager Credentials"
 
     _, iam_bindings = _get_project_iam_bindings(project_id, auth_headers)
@@ -1912,77 +1939,130 @@ def run_goal_3_checks(
             if "wiz" in em.lower() or "wiz" in disp.lower():
                 wiz_principals.add(f"serviceAccount:{em}")
 
-    c11_ok = len(wiz_principals) > 0
-    checks.append(
-        make_check(
-            check_id="1.1",
-            pillar=p1,
-            title="GCP Project Onboarded to Wiz (Wiz Connector Service Account / IAM Binding)",
-            passed=c11_ok,
-            max_points=10,
-            earned_points=10 if c11_ok else 0,
-            summary=(
-                f"Project `{project_id}` has active Wiz connector IAM principal(s): {sorted(wiz_principals)}."
-                if c11_ok
-                else f"No Wiz onboarding service account or IAM binding found in `{project_id}` (run the Wiz GCP onboarding script from Step 1)."
-            ),
-            evidence={
-                "wiz_iam_principals": sorted(wiz_principals),
-            },
-        )
-    )
-
     wiz_id_meta = _check_secret_metadata(project_id, "wiz-mcp-client-id", auth_headers)
     wiz_sec_meta = _check_secret_metadata(project_id, "wiz-mcp-client-secret", auth_headers)
     wiz_alt_sec_meta = _check_secret_metadata(project_id, "wiz-client-secret", auth_headers)
 
     has_wiz_secrets = (wiz_id_meta["enabled"] and wiz_sec_meta["enabled"]) or wiz_alt_sec_meta["enabled"]
-    wiz_oauth_verified = False
-    if wiz_id_meta["enabled"] and wiz_sec_meta["enabled"]:
-        cid_val = _access_secret_value_in_memory(project_id, "wiz-mcp-client-id", auth_headers)
-        csec_val = _access_secret_value_in_memory(project_id, "wiz-mcp-client-secret", auth_headers)
-        if cid_val and csec_val:
-            form_bytes = urllib.parse.urlencode(
-                {
-                    "grant_type": "client_credentials",
-                    "client_id": cid_val,
-                    "client_secret": csec_val,
-                    "audience": "wiz-api",
-                }
-            ).encode("utf-8")
-            st_wo, _, data_wo, _ = _http_request(
-                "https://auth.app.wiz.io/oauth/token",
-                method="POST",
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-                raw_bytes=form_bytes,
-                timeout=20,
+    wiz_configured = has_wiz_secrets or len(wiz_principals) > 0
+
+    if wiz_configured:
+        w21, w22 = 15, 10
+        w31, w31_partial, w32 = 15, 7, 10
+        w41, w41_partial, w42 = 15, 7, 10
+
+        c11_ok = len(wiz_principals) > 0
+        checks.append(
+            make_check(
+                check_id="1.1",
+                pillar=p1,
+                title="GCP Project Onboarded to Wiz (Wiz Connector Service Account / IAM Binding)",
+                passed=c11_ok,
+                max_points=10,
+                earned_points=10 if c11_ok else 0,
+                summary=(
+                    f"Project `{project_id}` has active Wiz connector IAM principal(s): {sorted(wiz_principals)}."
+                    if c11_ok
+                    else f"No Wiz onboarding service account or IAM binding found in `{project_id}` (run the Wiz GCP onboarding script from Step 1)."
+                ),
+                evidence={
+                    "wiz_configured": True,
+                    "wiz_iam_principals": sorted(wiz_principals),
+                },
             )
-            wiz_oauth_verified = st_wo == 200 and isinstance(data_wo, dict) and bool(data_wo.get("access_token"))
-
-    c12_ok = has_wiz_secrets
-    checks.append(
-        make_check(
-            check_id="1.2",
-            pillar=p1,
-            title="Wiz MCP Credentials Stored in Secret Manager (`wiz-mcp-client-id` & `wiz-mcp-client-secret`)",
-            passed=c12_ok,
-            max_points=15,
-            earned_points=15 if c12_ok else (7 if (wiz_id_meta["enabled"] or wiz_sec_meta["enabled"]) else 0),
-            summary=(
-                f"Wiz MCP credentials are ENABLED in Secret Manager (`oauth_token_exchange_verified={wiz_oauth_verified}`)."
-                if c12_ok
-                else "Missing `wiz-mcp-client-id` and/or `wiz-mcp-client-secret` in Secret Manager."
-            ),
-            evidence={
-                "wiz_mcp_client_id": wiz_id_meta,
-                "wiz_mcp_client_secret": wiz_sec_meta,
-                "wiz_client_secret_fallback": wiz_alt_sec_meta,
-                "wiz_oauth_token_exchange_verified": wiz_oauth_verified,
-            },
         )
-    )
 
-    # --- Step 2 (25 pts): GitHub MCP Credentials & Gemini Enterprise Org Policy Readiness ---
+        wiz_oauth_verified = False
+        if wiz_id_meta["enabled"] and wiz_sec_meta["enabled"]:
+            cid_val = _access_secret_value_in_memory(project_id, "wiz-mcp-client-id", auth_headers)
+            csec_val = _access_secret_value_in_memory(project_id, "wiz-mcp-client-secret", auth_headers)
+            if cid_val and csec_val:
+                form_bytes = urllib.parse.urlencode(
+                    {
+                        "grant_type": "client_credentials",
+                        "client_id": cid_val,
+                        "client_secret": csec_val,
+                        "audience": "wiz-api",
+                    }
+                ).encode("utf-8")
+                st_wo, _, data_wo, _ = _http_request(
+                    "https://auth.app.wiz.io/oauth/token",
+                    method="POST",
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    raw_bytes=form_bytes,
+                    timeout=20,
+                )
+                wiz_oauth_verified = st_wo == 200 and isinstance(data_wo, dict) and bool(data_wo.get("access_token"))
+
+        c12_ok = has_wiz_secrets
+        checks.append(
+            make_check(
+                check_id="1.2",
+                pillar=p1,
+                title="Wiz MCP Credentials Stored in Secret Manager (`wiz-mcp-client-id` & `wiz-mcp-client-secret`)",
+                passed=c12_ok,
+                max_points=15,
+                earned_points=15 if c12_ok else (7 if (wiz_id_meta["enabled"] or wiz_sec_meta["enabled"]) else 0),
+                summary=(
+                    f"Wiz MCP credentials are ENABLED in Secret Manager (`oauth_token_exchange_verified={wiz_oauth_verified}`)."
+                    if c12_ok
+                    else "Missing `wiz-mcp-client-id` and/or `wiz-mcp-client-secret` in Secret Manager."
+                ),
+                evidence={
+                    "wiz_configured": True,
+                    "wiz_mcp_client_id": wiz_id_meta,
+                    "wiz_mcp_client_secret": wiz_sec_meta,
+                    "wiz_client_secret_fallback": wiz_alt_sec_meta,
+                    "wiz_oauth_token_exchange_verified": wiz_oauth_verified,
+                },
+            )
+        )
+    else:
+        w21, w22 = 20, 13
+        w31, w31_partial, w32 = 20, 10, 13
+        w41, w41_partial, w42 = 20, 10, 14
+
+        checks.append(
+            make_check(
+                check_id="1.1",
+                pillar=p1,
+                title="GCP Project Onboarded to Wiz (Optional — Skipped)",
+                passed=True,
+                max_points=0,
+                earned_points=0,
+                status_override="SKIPPED",
+                summary=(
+                    f"Wiz integration is optional (removed from `codemender-mcp` in PR #4) and no Wiz IAM bindings or service accounts were found in `{project_id}`; Pillar 1 skipped and Pillars 2–4 reweighted to 33/33/34 = 100 pts."
+                ),
+                evidence={
+                    "wiz_configured": False,
+                    "wiz_iam_principals": [],
+                },
+            )
+        )
+        checks.append(
+            make_check(
+                check_id="1.2",
+                pillar=p1,
+                title="Wiz MCP Credentials Stored in Secret Manager (Optional — Skipped)",
+                passed=True,
+                max_points=0,
+                earned_points=0,
+                status_override="SKIPPED",
+                summary=(
+                    "Wiz MCP credentials are optional (removed from `codemender-mcp` in PR #4) and absent from Secret Manager; Pillar 1 skipped and Pillars 2–4 reweighted to 33/33/34 = 100 pts."
+                ),
+                evidence={
+                    "wiz_configured": False,
+                    "wiz_mcp_client_id": wiz_id_meta,
+                    "wiz_mcp_client_secret": wiz_sec_meta,
+                    "wiz_client_secret_fallback": wiz_alt_sec_meta,
+                    "wiz_oauth_token_exchange_verified": False,
+                },
+            )
+        )
+
+    # --- Step 2 (25 pts, or 33 pts when Wiz skipped): GitHub MCP Credentials & Gemini Enterprise Org Policy Readiness ---
     print("[3/6] Checking Goal 3 / Step 2: GitHub MCP Secret & Gemini Enterprise Custom MCP Org Policy...")
     p2 = "Pillar 2: GitHub MCP Credentials & Gemini Enterprise Org Policy Readiness"
 
@@ -2001,8 +2081,8 @@ def run_goal_3_checks(
             pillar=p2,
             title="Fine-Grained GitHub PAT Stored in Secret Manager (`github-mcp-pat`)",
             passed=c21_ok,
-            max_points=15,
-            earned_points=15 if c21_ok else 0,
+            max_points=w21,
+            earned_points=w21 if c21_ok else 0,
             summary=(
                 f"GitHub PAT secret `{active_gh_secret}` is ENABLED in Secret Manager."
                 if c21_ok
@@ -2074,8 +2154,8 @@ def run_goal_3_checks(
             pillar=p2,
             title="Gemini Enterprise Custom MCP Org Policy Unblocked (`disableCustomMcpServerConnector`)",
             passed=c22_ok,
-            max_points=10,
-            earned_points=10 if c22_ok else 0,
+            max_points=w22,
+            earned_points=w22 if c22_ok else 0,
             summary=(
                 f"`{constraint}` has `enforce=false` on `{project_id}` (Custom MCP connectors permitted)."
                 if c22_ok
@@ -2090,7 +2170,7 @@ def run_goal_3_checks(
         )
     )
 
-    # --- Step 3 (25 pts): Google Cloud Logging Remote MCP Server (logging.googleapis.com/mcp) ---
+    # --- Step 3 (25 pts, or 33 pts when Wiz skipped): Google Cloud Logging Remote MCP Server (logging.googleapis.com/mcp) ---
     print("[4/6] Checking Goal 3 / Step 3: Google Cloud Logging Remote MCP Server...")
     p3 = "Pillar 3: Google Cloud Logging Remote MCP Server (logging.googleapis.com/mcp)"
 
@@ -2149,8 +2229,8 @@ def run_goal_3_checks(
             pillar=p3,
             title="Cloud Logging API, Remote MCP Endpoint (`logging.googleapis.com/mcp`) & `roles/logging.viewer`",
             passed=c31_ok,
-            max_points=15,
-            earned_points=15 if c31_ok else (7 if logging_api_ok else 0),
+            max_points=w31,
+            earned_points=w31 if c31_ok else (w31_partial if logging_api_ok else 0),
             summary=(
                 f"`https://logging.googleapis.com/mcp` is active for `{project_id}` exposing {sorted(logging_mcp_tools.keys())}."
                 if c31_ok
@@ -2209,8 +2289,8 @@ def run_goal_3_checks(
             pillar=p3,
             title="Live `list_log_entries` Query via `https://logging.googleapis.com/mcp`",
             passed=live_log_call_ok,
-            max_points=10,
-            earned_points=10 if live_log_call_ok else 0,
+            max_points=w32,
+            earned_points=w32 if live_log_call_ok else 0,
             summary=(
                 f"Successfully executed `list_log_entries` via Google Cloud Logging Remote MCP on `projects/{project_id}`."
                 if live_log_call_ok
@@ -2225,7 +2305,7 @@ def run_goal_3_checks(
         )
     )
 
-    # --- Step 4 (25 pts): Seeded CodeMender Telemetry in Cloud Logging & Cross-Signal Correlation ---
+    # --- Step 4 (25 pts, or 34 pts when Wiz skipped): Seeded CodeMender Telemetry in Cloud Logging & Cross-Signal Correlation ---
     print("[5/6] Checking Goal 3 / Step 4: Seeded logs/codemender Telemetry & Cross-Signal Correlation...")
     p4 = "Pillar 4: Seeded CodeMender Telemetry in Cloud Logging & Cross-Signal Correlation"
 
@@ -2262,8 +2342,8 @@ def run_goal_3_checks(
             pillar=p4,
             title="Seeded `logs/codemender` Events (`CODEMENDER_SCAN_STARTED`, `CODEMENDER_FINDING`, `CODEMENDER_SANDBOX_ERROR`)",
             passed=c41_ok,
-            max_points=15,
-            earned_points=15 if c41_ok else (7 if entry_count > 0 else 0),
+            max_points=w41,
+            earned_points=w41 if c41_ok else (w41_partial if entry_count > 0 else 0),
             summary=(
                 f"`projects/{project_id}/logs/codemender` contains all 3 expected CodeMender event types across {entry_count} log entries."
                 if c41_ok
@@ -2313,8 +2393,8 @@ def run_goal_3_checks(
             pillar=p4,
             title="Cross-Signal Log Correlation via `codemender-mcp-server` (`search_codemender_logs`)",
             passed=corr_ok,
-            max_points=10,
-            earned_points=10 if corr_ok else 0,
+            max_points=w42,
+            earned_points=w42 if corr_ok else 0,
             summary=(
                 f"`codemender-mcp-server` correlated {corr_count} `codemender` Cloud Logging entry/entries with BigQuery findings."
                 if corr_ok
@@ -3242,7 +3322,12 @@ def render_markdown_report(
     lines.append("| Step ID | Step | Passed Checks | Score | Status |")
     lines.append("| :---: | :--- | :---: | :---: | :---: |")
     for s in summary.get("step_breakdown", []):
-        status_badge = "PASS" if s["earned_points"] == s["max_points"] else "PARTIAL/FAIL"
+        if s["max_points"] == 0:
+            status_badge = "SKIPPED"
+        elif s["earned_points"] == s["max_points"]:
+            status_badge = "PASS"
+        else:
+            status_badge = "PARTIAL/FAIL"
         lines.append(
             f"| `{s['step_id']}` | **{s['step_title']}** | {s['passed_checks']}/{s['total_checks']} | **{s['earned_points']} / {s['max_points']}** | `{status_badge}` |"
         )

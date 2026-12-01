@@ -37,10 +37,10 @@ on:
         type: string
         default: ""
       min_severity:
-        description: Lowest SARIF level to file as an issue (all findings still go to BigQuery)
+        description: Lowest severity or SARIF level to file as an issue (all findings still go to BigQuery)
         required: false
         type: choice
-        options: [NOTE, WARNING, ERROR]
+        options: [CRITICAL, HIGH, MEDIUM, LOW, ERROR, WARNING, NOTE]
         default: NOTE
       max_issues:
         description: Maximum new issues to create in this run
