@@ -57,6 +57,34 @@ class TestTools(unittest.TestCase):
     out = self._call("cm_validate", {"finding_id": "nope"})
     self.assertIn("Unknown finding_id", out["error"])
 
+  def test_build_mcp_handles_none_transport_security(self):
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+
+    with mock.patch("cm_mcp.server.FastMCP") as mock_fastmcp:
+      mock_mcp = mock.MagicMock()
+      mock_mcp.settings.transport_security = None
+      mock_fastmcp.return_value = mock_mcp
+      built = server.build_mcp(self.service, Settings(project="p"))
+      self.assertIs(built, mock_mcp)
+
+
+class TestBuildService(unittest.TestCase):
+
+  def test_build_service_propagates_bq_table(self):
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+
+    with (
+        mock.patch("cm_mcp.store.BigQueryStore") as mock_store_cls,
+        mock.patch("cm_mcp.cloud.GcsTransit"),
+        mock.patch("cm_mcp.cloud.CloudRunJobDispatcher"),
+    ):
+      settings = Settings(project="p", bq_dataset="ds", bq_table="custom_findings")
+      server.build_service(settings)
+      mock_store_cls.assert_called_once_with(
+          "p", "ds", "US", findings_table="custom_findings"
+      )
+      mock_store_cls.return_value.ensure_schema.assert_called_once()
+
 
 class TestAuth(unittest.TestCase):
 

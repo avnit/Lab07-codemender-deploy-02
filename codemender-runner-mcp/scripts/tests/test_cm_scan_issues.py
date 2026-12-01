@@ -102,6 +102,31 @@ class PublishTest(unittest.TestCase):
                      ["[CodeMender] ERROR: CWE-3 in src/f3.py:13",
                       "[CodeMender] WARNING: CWE-2 in src/f2.py:12"])
 
+  def test_unified_critical_high_medium_low_severity_rank_and_cli_choices(self):
+    gh = FakeIssues()
+    findings = [
+        _finding(1, "LOW"),
+        _finding(2, "MEDIUM"),
+        _finding(3, "HIGH"),
+        _finding(4, "CRITICAL"),
+    ]
+    res = csi.publish(
+        findings, gh, "acme/widgets", min_severity="WARNING", log=lambda _: None
+    )
+    self.assertEqual(res.filtered, 1)  # LOW filtered out; MEDIUM/HIGH/CRITICAL kept
+    self.assertEqual(
+        [t for t, _, _ in gh.created],
+        [
+            "[CodeMender] CRITICAL: CWE-4 in src/f4.py:14",
+            "[CodeMender] HIGH: CWE-3 in src/f3.py:13",
+            "[CodeMender] MEDIUM: CWE-2 in src/f2.py:12",
+        ],
+    )
+    # Verify main CLI accepts CRITICAL/HIGH/MEDIUM/LOW choices without argparse exit
+    with unittest.mock.patch.dict("os.environ", {"CODEMENDER_MCP_URL": ""}, clear=False):
+      rc = csi.main(["--repo", "acme/widgets", "--min-severity", "HIGH"])
+      self.assertEqual(rc, 2)  # Failed on missing URL, not invalid --min-severity choice
+
   def test_max_issues_caps_creation(self):
     gh = FakeIssues()
     res = csi.publish([_finding(i) for i in range(5)], gh, "acme/widgets", max_issues=2,

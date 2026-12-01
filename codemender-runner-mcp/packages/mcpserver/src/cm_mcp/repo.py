@@ -13,9 +13,11 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tarfile
 from typing import Optional, Sequence
+import urllib.parse
 
 import requests
 
@@ -48,12 +50,34 @@ class RepoRef:
   @classmethod
   def parse(cls, spec: str) -> "RepoRef":
     """Parses `owner/repo`, a github.com URL, or any HTTPS git URL."""
-    text = (spec or "").strip()
-    if not text:
+    if not isinstance(spec, str):
       raise RepoError("Repository must be a non-empty string.")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in spec):
+      raise RepoError(
+          f"Unsupported repository {spec!r}: control characters are not allowed."
+      )
+    text = spec.strip()
+    if not text or any(ch.isspace() for ch in text):
+      raise RepoError(
+          "Repository must be a non-empty string without whitespace."
+      )
+    if text.startswith("-"):
+      raise RepoError(
+          f"Unsupported repository {spec!r}: cannot start with '-'."
+      )
     match = _OWNER_REPO_RE.match(text)
     if match:
       owner, name = match.groups()
+      if (
+          owner.startswith("-")
+          or name.startswith("-")
+          or owner in (".", "..")
+          or name in (".", "..")
+      ):
+        raise RepoError(
+            f"Unsupported repository {spec!r}: owner and repo must not start"
+            " with '-'."
+        )
       return cls(f"https://github.com/{owner}/{name}.git", f"{owner}/{name}", True)
     gh = re.match(
         r"^(?:https://|git@)github\.com[/:]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$",
@@ -61,8 +85,31 @@ class RepoRef:
     )
     if gh:
       owner, name = gh.groups()
+      if (
+          owner.startswith("-")
+          or name.startswith("-")
+          or owner in (".", "..")
+          or name in (".", "..")
+      ):
+        raise RepoError(
+            f"Unsupported repository {spec!r}: owner and repo must not start"
+            " with '-'."
+        )
       return cls(f"https://github.com/{owner}/{name}.git", f"{owner}/{name}", True)
-    if text.startswith("https://") and "@" not in text.split("/")[2]:
+    parsed = urllib.parse.urlparse(text)
+    if (
+        parsed.scheme == "https"
+        and parsed.hostname
+        and parsed.username is None
+        and parsed.password is None
+        and "@" not in parsed.netloc
+        and not parsed.params
+        and not parsed.query
+        and not parsed.fragment
+        and "?" not in text
+        and "#" not in text
+        and parsed.path.strip("/")
+    ):
       return cls(text, text, False)
     raise RepoError(
         f"Unsupported repository {spec!r}: use 'owner/repo' or an HTTPS URL"
@@ -123,34 +170,67 @@ class GitClient:
       raise RepoError(f"git {args[0]} failed (exit {res.returncode}): {err.strip()}")
     return res.stdout.decode("utf-8", "replace").strip()
 
-  def clone(self, repo: RepoRef, dest: Path, ref: str = "") -> str:
+  def clone(
+      self,
+      repo: RepoRef,
+      dest: Path,
+      ref: str = "",
+      *,
+      depth: Optional[int] = 2,
+  ) -> str:
     """Clones `repo` at `ref` (branch, tag or SHA; default branch if empty).
+
+    Uses `--depth 2` by default so differential scans (`HEAD~1`) resolve
+    cleanly, falling back to a full clone/fetch if shallow fails.
 
     Returns:
       The checked-out commit SHA.
     """
     dest.parent.mkdir(parents=True, exist_ok=True)
     ref = (ref or "").strip()
+    if ref.startswith("-"):
+      raise RepoError(f"Invalid git ref {ref!r}: cannot start with '-'.")
+    depth_args = ["--depth", str(depth)] if depth is not None else []
     if ref and not _SHA_RE.match(ref):
-      self._git(
-          ["clone", "--depth", "1", "--branch", ref, repo.clone_url, str(dest)],
-          repo=repo,
-      )
+      try:
+        self._git(
+            ["clone", *depth_args, "--branch", ref, "--", repo.clone_url, str(dest)],
+            repo=repo,
+        )
+      except RepoError:
+        if not depth_args:
+          raise
+        shutil.rmtree(dest, ignore_errors=True)
+        self._git(
+            ["clone", "--branch", ref, "--", repo.clone_url, str(dest)],
+            repo=repo,
+        )
     elif ref and len(ref) == 40:
       # Shallow fetch of an exact commit; fall back to a full clone for hosts
       # that do not allow fetching unadvertised SHAs.
       dest.mkdir(parents=True, exist_ok=True)
       self._git(["init", "-q"], cwd=dest)
-      self._git(["remote", "add", "origin", repo.clone_url], cwd=dest)
+      self._git(["remote", "add", "--", "origin", repo.clone_url], cwd=dest)
       try:
-        self._git(["fetch", "--depth", "1", "origin", ref], cwd=dest, repo=repo)
+        self._git(
+            ["fetch", *depth_args, "origin", "--", ref], cwd=dest, repo=repo
+        )
       except RepoError:
         self._git(["fetch", "origin"], cwd=dest, repo=repo)
-      self._git(["checkout", "-q", "--detach", ref], cwd=dest)
+      self._git(["checkout", "-q", "--detach", ref, "--"], cwd=dest)
+    elif not ref:
+      try:
+        self._git(
+            ["clone", *depth_args, "--", repo.clone_url, str(dest)], repo=repo
+        )
+      except RepoError:
+        if not depth_args:
+          raise
+        shutil.rmtree(dest, ignore_errors=True)
+        self._git(["clone", "--", repo.clone_url, str(dest)], repo=repo)
     else:
-      self._git(["clone", repo.clone_url, str(dest)], repo=repo)
-      if ref:
-        self._git(["checkout", "--detach", ref], cwd=dest)
+      self._git(["clone", "--", repo.clone_url, str(dest)], repo=repo)
+      self._git(["checkout", "--detach", ref, "--"], cwd=dest)
     return self.head_sha(dest)
 
   def head_sha(self, repo_dir: Path) -> str:
@@ -181,11 +261,13 @@ class GitClient:
     Returns:
       The new commit SHA.
     """
-    self._git(["checkout", "-B", branch, base_sha], cwd=repo_dir)
+    if base_sha.startswith("-") or branch.startswith("-"):
+      raise RepoError("Invalid git ref or branch name: cannot start with '-'.")
+    self._git(["checkout", "-B", branch, base_sha, "--"], cwd=repo_dir)
     self._git(["apply", "--index", "--whitespace=nowarn", "-"], cwd=repo_dir,
               input_bytes=patch)
     self._git(["commit", "-m", message], cwd=repo_dir)
-    self._git(["push", "--force", "origin", f"HEAD:refs/heads/{branch}"],
+    self._git(["push", "--force", "origin", "--", f"HEAD:refs/heads/{branch}"],
               cwd=repo_dir, repo=repo)
     return self.head_sha(repo_dir)
 

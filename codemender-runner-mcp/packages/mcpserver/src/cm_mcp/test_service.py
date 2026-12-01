@@ -155,7 +155,9 @@ class TestFind(ServiceTestBase):
     view = self._scan("main")
     self.assertEqual(view["status"], "SUCCEEDED")
     self.assertEqual(view["finding_count"], 2)
-    self.assertEqual(view["result"]["by_severity"], {"ERROR": 1, "WARNING": 1})
+    self.assertEqual(view["result"]["by_severity"], {"HIGH": 1, "MEDIUM": 1})
+    self.assertEqual(sorted(f["severity"] for f in self.store.findings.values()),
+                     ["HIGH", "MEDIUM"])
     self.assertEqual(self.git.clones, [("acme/widgets", "main")])
     command, manifest_arg = self.dispatcher.calls[0]
     self.assertEqual(command, "find-full")
@@ -211,6 +213,62 @@ class TestFind(ServiceTestBase):
   def test_rejects_bad_repo(self):
     with self.assertRaises(RepoError):
       self.service.start_find("https://user:secret@example.com/x.git")
+
+  def test_find_exit_50_ingests_partial_sarif_and_marks_budget_exceeded(self):
+    view = self._scan()
+    job_id = view["job_id"]
+    job = self.store.get_job(job_id)
+    self.store.update_job(job_id, {"status": "RUNNING"})
+    self.store.findings.clear()
+    receipt_uri = f"{job['gcs_prefix']}/output/receipt.json"
+    receipt = json.loads(self.transit.objects[receipt_uri])
+    receipt["status"] = "FAILURE"
+    receipt["exit_code"] = 50
+    receipt["partial"] = True
+    receipt["error"] = "cm-runner reached budget limit (exit 50); partial SARIF captured"
+    self.transit.objects[receipt_uri] = json.dumps(receipt).encode()
+
+    reconciled = self.service.reconcile(job_id)
+    self.assertEqual(reconciled["status"], "SUCCEEDED")
+    result = json.loads(reconciled["result"])
+    self.assertTrue(result["partial"])
+    self.assertTrue(result["budget_exceeded"])
+    self.assertEqual(len(self.store.findings), 2)
+
+  def test_find_exit_50_without_sarif_fails(self):
+    self.dispatcher.exit_code = 50
+    view = self._scan()
+    self.assertEqual(view["status"], "FAILED")
+    self.assertEqual(self.store.findings, {})
+
+  def test_mock_findings_schema_compatible(self):
+    mock_row = {
+        "event_type": "CODEMENDER_FINDING",
+        "issue_id": "CM-0001",
+        "finding_id": "CM-0001",
+        "session_id": "cm-session-mock-watchlist-0001",
+        "repository": "avnit/Lab07-CloudRun-Service-Deploy-1",
+        "commit_sha": "",
+        "severity": "CRITICAL",
+        "cwe_id": "CWE-89",
+        "vulnerability_type": "SQL_INJECTION",
+        "file_path": "app/db.py",
+        "line_number": 294,
+        "title": "SQL injection in search_items",
+        "description": "Parameterized query missing.",
+        "status": "OPEN",
+        "patch_ref": "",
+        "pr_url": "",
+        "wiz_issue_id": "wiz-issue-0001",
+        "message": "CodeMender finding CM-0001 (CWE-89) in app/db.py:294",
+    }
+    self.store.insert_findings([mock_row])
+    listed = self.service.list_findings("avnit/Lab07-CloudRun-Service-Deploy-1")
+    self.assertEqual(len(listed), 1)
+    self.assertEqual(listed[0]["finding_id"], "CM-0001")
+    self.assertEqual(listed[0]["repo"], "avnit/Lab07-CloudRun-Service-Deploy-1")
+    self.assertEqual(listed[0]["rule_id"], "CWE-89")
+    self.assertEqual(listed[0]["start_line"], 294)
 
 
 class TestValidate(ServiceTestBase):
@@ -322,9 +380,70 @@ class TestRepo(unittest.TestCase):
                      "acme/widgets")
     ref = RepoRef.parse("https://gitlab.com/acme/widgets.git")
     self.assertFalse(ref.github)
-    for bad in ("", "https://u:p@github.com/a/b", "ftp://x/y", "a/b/c"):
-      with self.assertRaises(RepoError):
+    for bad in (
+        "",
+        "https://u:p@github.com/a/b",
+        "https://user@gitlab.com/a/b.git",
+        "https://",
+        "https:///owner/repo",
+        "https://gitlab.com/a/b?branch=main",
+        "https://gitlab.com/a/b#readme",
+        "ftp://x/y",
+        "a/b/c",
+        "-owner/repo",
+        "owner/-repo",
+        "https://github.com/owner/-repo",
+        "acme/widgets extra",
+        "acme/widgets\n",
+        "acme/widgets\x00",
+    ):
+      with self.assertRaises(RepoError, msg=f"Should reject {bad!r}"):
         RepoRef.parse(bad)
+
+  def test_git_client_rejects_leading_dash_refs_and_uses_end_of_options(self):
+    client = GitClient()
+    repo = RepoRef.parse("acme/widgets")
+    with self.assertRaises(RepoError):
+      client.clone(repo, Path("/tmp/unused"), ref="--upload-pack=evil")
+    with self.assertRaises(RepoError):
+      client.apply_and_push(
+          repo,
+          Path("/tmp/unused"),
+          base_sha="-bad",
+          branch="codemender/fix-1",
+          patch=b"",
+          message="m",
+      )
+    with self.assertRaises(RepoError):
+      client.apply_and_push(
+          repo,
+          Path("/tmp/unused"),
+          base_sha="a" * 40,
+          branch="--orphan",
+          patch=b"",
+          message="m",
+      )
+
+  def test_git_client_clone_depth_2_supports_head_tilde_1(self):
+    if shutil.which("git") is None:
+      self.skipTest("git not installed")
+    tmp = Path(tempfile.mkdtemp())
+    self.addCleanup(shutil.rmtree, tmp, True)
+    origin, seed = tmp / "origin.git", tmp / "seed"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
+    for idx in ("1", "2"):
+      (seed / "app.py").write_text(f"v{idx}\n")
+      subprocess.run(["git", "add", "."], cwd=seed, check=True, capture_output=True)
+      subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", f"c{idx}"],
+                     cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", str(origin), "main"], cwd=seed, check=True, capture_output=True)
+
+    repo = RepoRef(clone_url=f"file://{origin}", full_name="local/origin", github=False)
+    work = tmp / "work"
+    GitClient().clone(repo, work, "main")
+    res = subprocess.run(["git", "rev-parse", "--verify", "HEAD~1"], cwd=work, capture_output=True)
+    self.assertEqual(res.returncode, 0, res.stderr.decode())
 
   def test_token_is_not_persisted_in_git_config(self):
     client = GitClient(token="s3cr3t")
@@ -374,6 +493,147 @@ class TestGitClientEndToEnd(unittest.TestCase):
                           "codemender/fix-1:app.py"], capture_output=True, check=True)
     self.assertEqual(out.stdout, b"y\n")
     self.assertEqual(len(commit), 40)
+
+
+class TestSeededFindingsAndSchemaMigration(ServiceTestBase):
+  """Verifies seeded Lab 7 JSONL rows (no sarif, alias IDs, ref fallback) and BQ schema evolution."""
+
+  def _seed_lab07_row(self, **overrides) -> dict:
+    row = {
+        "event_type": "CODEMENDER_FINDING",
+        "issue_id": "CM-0001",
+        "finding_id": "CM-0001",
+        "id": "row-0001",
+        "session_id": "cm-session-mock-watchlist-0001",
+        "repository": "avnit/Lab07-CloudRun-Service-Deploy",
+        "ref": "release",
+        "commit_sha": "",
+        "severity": "CRITICAL",
+        "cwe_id": "CWE-89",
+        "vulnerability_type": "SQL_INJECTION",
+        "file_path": "app/db.py",
+        "line_number": 294,
+        "title": "SQL injection in search_items",
+        "description": "search_items() interpolates the source query parameter.",
+        "status": "OPEN",
+        "patch_ref": "",
+        "pr_url": "",
+        "wiz_issue_id": "wiz-issue-0001",
+        "message": "CodeMender finding CM-0001 (CWE-89) in app/db.py:294",
+    }
+    row.update(overrides)
+    self.store.insert_findings([row])
+    return row
+
+  def test_seeded_jsonl_row_list_get_validate_fix_and_push_ref_fallback(self):
+    self._seed_lab07_row()
+    listed = self.service.list_findings("avnit/Lab07-CloudRun-Service-Deploy")
+    self.assertEqual(len(listed), 1)
+    self.assertEqual(listed[0]["wiz_issue_id"], "wiz-issue-0001")
+
+    by_wiz = self.service.get_finding("wiz-issue-0001")
+    self.assertEqual(by_wiz["finding_id"], "CM-0001")
+    self.assertEqual(by_wiz["repo"], "avnit/Lab07-CloudRun-Service-Deploy")
+
+    v_view = self.service.start_validate("CM-0001")
+    self.assertEqual(v_view["status"], "SUCCEEDED")
+    self.assertEqual(v_view["finding_id"], "CM-0001")
+    self.assertEqual(self.service.get_finding("CM-0001")["status"], "VERIFIED")
+
+    # Fix via alias ID and empty commit_sha: clones branch `ref="release"`
+    f_view = self.service.start_fix("wiz-issue-0001", patch_mode="pr")
+    self.assertEqual(f_view["status"], "SUCCEEDED")
+    self.assertEqual(f_view["finding_id"], "CM-0001")
+    self.assertEqual(self.service.get_finding("CM-0001")["status"], "PATCHED")
+    self.assertEqual(self.git.clones[-1], ("avnit/Lab07-CloudRun-Service-Deploy", "release"))
+    self.assertEqual(self.github.prs[-1]["base"], "release")
+
+  def test_start_validate_rejects_finding_missing_sarif_and_file_path(self):
+    self._seed_lab07_row(
+        finding_id="CM-EMPTY-PATH",
+        issue_id="CM-EMPTY-PATH",
+        wiz_issue_id="",
+        file_path="",
+        sarif="",
+    )
+    with self.assertRaisesRegex(ServiceError, "has no SARIF document stored"):
+      self.service.start_validate("CM-EMPTY-PATH")
+
+    self.store.insert_findings([{
+        "finding_id": "CM-ABSENT-PATH",
+        "repo": "avnit/Lab07-CloudRun-Service-Deploy",
+        "severity": "HIGH",
+        "status": "OPEN",
+    }])
+    with self.assertRaisesRegex(ServiceError, "has no SARIF document stored"):
+      self.service.start_validate("CM-ABSENT-PATH")
+
+  def test_bigquery_store_evolves_legacy_schema_and_handles_iam(self):
+    from unittest import mock  # pylint: disable=import-outside-toplevel
+    from cm_mcp.store import BigQueryStore, FINDING_SCHEMA, JOB_SCHEMA  # pylint: disable=import-outside-toplevel
+
+    class _FakeNotFound(Exception):
+      pass
+
+    class _FakeForbidden(Exception):
+      pass
+
+    fake_bq = mock.MagicMock()
+
+    def _make_field(name, ftype, mode="NULLABLE", description=None, fields=()):
+      f = mock.MagicMock()
+      f.name = name
+      f.field_type = ftype
+      f.mode = mode
+      f.description = description
+      f.fields = fields
+      return f
+
+    fake_bq.SchemaField.side_effect = _make_field
+    mock_client = mock.MagicMock()
+    fake_bq.Client.return_value = mock_client
+
+    legacy_cols = [
+        "finding_id", "scan_job_id", "repo", "ref", "commit_sha", "payload_uri",
+        "fingerprint", "rule_id", "severity", "message", "file_path",
+        "start_line", "end_line", "status", "verify_status", "dismiss_reason",
+        "fix_status", "sarif", "verified_sarif", "patch", "patch_branch",
+        "patch_commit", "pr_url", "last_job_id", "created_at", "updated_at",
+    ]
+    jobs_tbl = mock.MagicMock()
+    jobs_tbl.schema = [_make_field(n, t, mode="NULLABLE") for n, t in JOB_SCHEMA.items()]
+    findings_tbl = mock.MagicMock()
+    findings_tbl.schema = [
+        _make_field(n, FINDING_SCHEMA[n], mode=("REQUIRED" if n == "created_at" else "NULLABLE"))
+        for n in legacy_cols
+    ]
+    mock_client.get_table.side_effect = [jobs_tbl, findings_tbl]
+
+    fake_exc_mod = type("exceptions", (), {"NotFound": _FakeNotFound, "Forbidden": _FakeForbidden})
+    fake_cloud_mod = mock.MagicMock(bigquery=fake_bq, exceptions=fake_exc_mod)
+    with mock.patch.dict(
+        "sys.modules",
+        {
+            "google": mock.MagicMock(cloud=fake_cloud_mod),
+            "google.cloud": fake_cloud_mod,
+            "google.cloud.bigquery": fake_bq,
+            "google.cloud.exceptions": fake_exc_mod,
+        },
+    ):
+      store = BigQueryStore("proj", "codemender", "US", findings_table="custom_findings")
+      store.ensure_schema()
+
+      mock_client.create_dataset.assert_not_called()
+      mock_client.update_table.assert_called_once_with(findings_tbl, ["schema"])
+      evolved = {f.name: f for f in findings_tbl.schema}
+      self.assertEqual(evolved["created_at"].mode, "NULLABLE")
+      self.assertEqual(set(evolved.keys()), set(FINDING_SCHEMA.keys()))
+
+      # Missing dataset with dataset-scoped IAM Forbidden -> clear PermissionError
+      mock_client.get_dataset.side_effect = _FakeNotFound("missing")
+      mock_client.create_dataset.side_effect = _FakeForbidden("denied")
+      with self.assertRaisesRegex(PermissionError, "bigquery.datasets.create"):
+        store.ensure_schema()
 
 
 if __name__ == "__main__":

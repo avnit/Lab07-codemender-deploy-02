@@ -16,9 +16,11 @@
 
 """Hermetic Markdown link and anchor validator for repository documentation."""
 
+import argparse
 from collections.abc import Sequence
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 
@@ -178,6 +180,13 @@ def validate_markdown_files(
     raw_text = doc_path.read_text(encoding="utf-8")
 
     for target in extract_links(raw_text):
+      if target.lower().startswith("file://"):
+        errors.append(
+            f"{rel_path}: local file:// link {target!r} is forbidden in "
+            "documentation; use a relative path or HTTPS URL"
+        )
+        continue
+
       if target.startswith(_EXTERNAL_SCHEMES):
         continue
 
@@ -347,9 +356,38 @@ Check [valid link](existing.md) and [`code` label](code-label.md).
       self.assertTrue(any("root-relative link" in e for e in errs))
       self.assertTrue(any("escapes repository root" in e for e in errs))
 
+  def test_validator_rejects_file_uri_and_cli_root(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      (root / "bad.md").write_text(
+          "# Bad\n\n- [Local](file:///tmp/workstation/file.md)\n",
+          encoding="utf-8",
+      )
+      errs = validate_markdown_files(root, ("bad.md",))
+      self.assertEqual(len(errs), 1)
+      self.assertIn("file://", errs[0])
+      self.assertEqual(main(["--root", str(root)]), 1)
+
+      (root / "bad.md").write_text("# Good\n\nAll good.\n", encoding="utf-8")
+      self.assertEqual(main(["--root", str(root)]), 0)
+
   def test_repository_markdown_links_and_anchors(self):
     test_markdown_links_and_anchors()
 
 
+def main(argv: Sequence[str] | None = None) -> int:
+  """CLI entrypoint supporting `--root <dir>` or standard `unittest` execution."""
+  parser = argparse.ArgumentParser(add_help=False)
+  parser.add_argument("--root", default=None)
+  ns, remaining = parser.parse_known_args(list(argv) if argv is not None else sys.argv[1:])
+  if ns.root is not None:
+    errors = validate_markdown_files(Path(ns.root).resolve())
+    for err in errors:
+      print(err, file=sys.stderr)
+    return 1 if errors else 0
+  unittest.main(argv=[sys.argv[0], *remaining])
+  return 0
+
+
 if __name__ == "__main__":
-  unittest.main()
+  sys.exit(main())

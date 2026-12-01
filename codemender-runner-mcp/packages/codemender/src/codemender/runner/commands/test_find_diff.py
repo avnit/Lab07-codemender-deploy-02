@@ -1205,10 +1205,6 @@ esac
       self.assertEqual(res.stdout, "")
 
 
-if __name__ == "__main__":
-  unittest.main()
-
-
 class TestFindFullScan(FindDiffTestBase):
   """`full_scan=True` (cm-runner find-full) scans the whole repository."""
 
@@ -1248,3 +1244,163 @@ class TestFindFullScan(FindDiffTestBase):
     )
     self.assertEqual(args.command, "find-full")
     self.assertEqual(args.out, "/tmp/o")
+
+
+class TestFindDiffBudgetAndScanOptions(FindDiffTestBase):
+  """Tests for exit code 50 partial SARIF recovery, shallow diagnostics, and opt-in scan flags."""
+
+  def test_exit_50_budget_exceeded_extracts_partial_sarif_and_exits_ok(self):
+    repo_path = Path(self.repo).resolve()
+    out_dir = Path(self.tmp) / "partial_out"
+    find_key = (
+        "find",
+        str(repo_path),
+        "-y",
+        "--bypass-warning",
+        "--diff=HEAD",
+        "--diff-workers=8",
+        "--fail-on",
+        "NONE",
+    )
+    adapter = RecordingCmAdapter(
+        responses={
+            find_key: CmResult(
+                args=("/fake/bin/cm", *find_key),
+                exit_code=50,
+                stdout="Budget exceeded after scanning partial set\n",
+                stderr="ExitBudgetExceeded\n",
+                tokens=TokenUsage(500, 100, 600),
+            ),
+        }
+    )
+    cfg = find_diff.FindDiffConfig(repo=repo_path, base="HEAD", out=out_dir)
+
+    rc, stdout, stderr = self.execute_find_diff(cfg, adapter)
+
+    self.assertEqual(rc, exit_codes.OK, stderr)
+    self.assertIn("budget limit", stderr)
+    self.assertEqual(len(adapter.calls), 3)
+    self.assertTrue((out_dir / "report.sarif").is_file())
+    self.assertTrue((out_dir / "report.md").is_file())
+    parsed = json.loads(stdout.strip())
+    self.assertEqual(len(parsed["runs"][0]["results"]), 2)
+
+  def test_exit_50_fails_when_report_sarif_fails_or_invalid(self):
+    repo_path = Path(self.repo).resolve()
+    find_key = (
+        "find",
+        str(repo_path),
+        "-y",
+        "--bypass-warning",
+        "--diff=HEAD",
+        "--diff-workers=8",
+        "--fail-on",
+        "NONE",
+    )
+    adapter = RecordingCmAdapter(
+        responses={
+            find_key: CmResult(
+                args=("/fake/bin/cm", *find_key),
+                exit_code=50,
+                stdout="",
+                stderr="budget exceeded\n",
+                tokens=TokenUsage(),
+            ),
+            ("report", "--format", "sarif"): CmResult(
+                args=("/fake/bin/cm", "report", "--format", "sarif"),
+                exit_code=1,
+                stdout="",
+                stderr="corrupt db\n",
+                tokens=TokenUsage(),
+            ),
+        }
+    )
+    cfg = find_diff.FindDiffConfig(repo=repo_path, base="HEAD")
+
+    rc, stdout, stderr = self.execute_find_diff(cfg, adapter)
+
+    self.assertEqual(rc, exit_codes.FAILED)
+    self.assertEqual(stdout, "")
+    self.assertIn("corrupt db", stderr)
+
+  def test_include_hidden_and_include_extensions_plumbing(self):
+    repo_path = Path(self.repo).resolve()
+    adapter = RecordingCmAdapter()
+    rc = cli_main.dispatch(
+        "find-full",
+        adapter,
+        repo=repo_path,
+        include_hidden=True,
+        include_extensions=".py,.ts",
+        auto_init=False,
+    )
+    self.assertEqual(rc, exit_codes.OK)
+    self.assertEqual(
+        adapter.calls[0]["args"],
+        [
+            "find",
+            repo_path.as_posix(),
+            "-y",
+            "--bypass-warning",
+            "--include-hidden",
+            "--include-extensions=.py,.ts",
+            "--fail-on",
+            "NONE",
+        ],
+    )
+
+    parsed = cli_main.build_parser().parse_args([
+        "find-diff",
+        "--repo",
+        self.repo,
+        "--include-hidden",
+        "--include-extensions",
+        ".py, .go",
+    ])
+    cfg = find_diff.config_from_args(parsed)
+    self.assertTrue(cfg.include_hidden)
+    self.assertEqual(cfg.include_extensions, (".py", ".go"))
+
+  def test_invalid_include_extensions_rejected_with_usage(self):
+    repo_path = Path(self.repo).resolve()
+    for bad in (("-bad",), ("",), ".py,"):
+      with self.subTest(bad=bad):
+        adapter = RecordingCmAdapter()
+        cfg = find_diff.FindDiffConfig(
+            repo=repo_path, full_scan=True, include_extensions=bad
+        )
+        rc, stdout, _ = self.execute_find_diff(cfg, adapter)
+        self.assertEqual(rc, exit_codes.USAGE)
+        self.assertEqual(stdout, "")
+        self.assertEqual(adapter.calls, [])
+
+  def test_shallow_clone_missing_base_logs_diagnostic(self):
+    # Create a shallow clone with depth=1 from a 2-commit origin so HEAD~1 is absent
+    origin = Path(self.tmp) / "origin_shallow.git"
+    seed = Path(self.tmp) / "seed_shallow"
+    shallow_work = Path(self.tmp) / "shallow_work"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=seed, check=True, capture_output=True)
+    for i in ("1", "2"):
+      (seed / "f.txt").write_text(i, encoding="utf-8")
+      subprocess.run(["git", "add", "."], cwd=seed, check=True, capture_output=True)
+      subprocess.run(["git", "commit", "-m", f"c{i}"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", str(origin), "main"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "clone", "--depth", "1", f"file://{origin}", str(shallow_work)],
+        check=True,
+        capture_output=True,
+    )
+
+    adapter = RecordingCmAdapter()
+    cfg = find_diff.FindDiffConfig(repo=shallow_work, base="HEAD~1")
+    rc, stdout, stderr = self.execute_find_diff(cfg, adapter)
+    self.assertEqual(rc, exit_codes.FAILED)
+    self.assertEqual(stdout, "")
+    self.assertIn("shallow clone", stderr)
+
+
+if __name__ == "__main__":
+  unittest.main()

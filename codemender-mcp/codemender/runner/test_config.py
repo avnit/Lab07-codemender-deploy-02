@@ -168,6 +168,68 @@ class TestConfig(unittest.TestCase):
               data = yaml.safe_load(f)
             self.assertEqual(data["build"]["command"], "npm install && npm test")
 
+  def test_deep_merge_preserves_global_scan_and_sandbox_defaults(self):
+    """Repo config under scan/sandbox merges recursively instead of wiping global keys."""
+    with tempfile.TemporaryDirectory() as temp_home:
+      with tempfile.TemporaryDirectory() as repo_dir:
+        cm_dir = os.path.join(temp_home, ".codemender")
+        os.makedirs(cm_dir, exist_ok=True)
+        global_cfg = {
+            "scan": {"timeout": 600, "include_hidden": False, "nested": {"a": 1, "b": 2}},
+            "sandbox": {"extra_flag": "keep", "mounts": {"cache": "/tmp/c"}},
+            "tools": {"custom_opt": True, "confirm_commands": True},
+        }
+        with open(os.path.join(cm_dir, "config.yaml"), "w", encoding="utf-8") as f:
+          yaml.dump(global_cfg, f)
+
+        local_cfg = {
+            "scan": {"include_hidden": True, "nested": {"b": 99}},
+            "tools": {"custom_opt": False},
+        }
+        with open(os.path.join(repo_dir, ".codemender.yaml"), "w", encoding="utf-8") as f:
+          yaml.dump(local_cfg, f)
+
+        with unittest.mock.patch("os.path.expanduser", return_value=temp_home):
+          inject_codemender_config(repo_dir, config=OrchestratorConfig())
+          with open(os.path.join(cm_dir, "config.yaml"), "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+
+        self.assertEqual(data["scan"]["timeout"], 600)
+        self.assertTrue(data["scan"]["include_hidden"])
+        self.assertEqual(data["scan"]["nested"], {"a": 1, "b": 99})
+        self.assertEqual(data["sandbox"]["extra_flag"], "keep")
+        self.assertEqual(data["sandbox"]["mounts"]["cache"], "/tmp/c")
+        self.assertEqual(data["sandbox"]["mounts"]["target_dir"], os.path.abspath(repo_dir))
+        self.assertFalse(data["tools"]["custom_opt"])
+        self.assertFalse(data["tools"]["confirm_commands"])
+        self.assertFalse(data["tools"]["confirm_writes"])
+
+  def test_non_dict_tools_and_scan_sections_are_ignored_with_warning(self):
+    """Malformed non-dict tools/scan in repo config never crash headless overrides."""
+    with tempfile.TemporaryDirectory() as temp_home:
+      with tempfile.TemporaryDirectory() as repo_dir:
+        local_cfg = {
+            "tools": "invalid-string",
+            "scan": ["not", "a", "dict"],
+            "sandbox": 123,
+        }
+        with open(os.path.join(repo_dir, ".codemender.yaml"), "w", encoding="utf-8") as f:
+          yaml.dump(local_cfg, f)
+
+        with (
+            unittest.mock.patch("os.path.expanduser", return_value=temp_home),
+            self.assertLogs("codemender-orchestrator", level="WARNING") as logs,
+        ):
+          inject_codemender_config(repo_dir, config=OrchestratorConfig())
+          out_config = os.path.join(temp_home, ".codemender", "config.yaml")
+          with open(out_config, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+
+        self.assertFalse(data["tools"]["confirm_commands"])
+        self.assertFalse(data["tools"]["confirm_writes"])
+        self.assertNotIn("scan", data)
+        self.assertTrue(any("non-dict" in msg for msg in logs.output))
+
 
 if __name__ == "__main__":
   unittest.main()

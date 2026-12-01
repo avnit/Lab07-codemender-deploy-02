@@ -42,7 +42,16 @@ from typing import Any, Callable
 
 LABEL = "codemender"
 LABEL_COLOR = "B60205"
-SEVERITY_RANK = {"ERROR": 3, "WARNING": 2, "NOTE": 1, "NONE": 0}
+SEVERITY_RANK = {
+    "CRITICAL": 4,
+    "HIGH": 3,
+    "ERROR": 3,
+    "MEDIUM": 2,
+    "WARNING": 2,
+    "LOW": 1,
+    "NOTE": 1,
+    "NONE": 0,
+}
 _MARKER_RE = re.compile(r"<!--\s*codemender:fingerprint=([^\s>]+)\s*-->")
 _TERMINAL = ("SUCCEEDED", "FAILED")
 
@@ -327,8 +336,12 @@ def main(argv: list[str] | None = None) -> int:
   p.add_argument("--ref", default="", help="Branch, tag or commit (default: default branch)")
   p.add_argument("--issues-repo", default="", help="Repository to file issues in (default: --repo)")
   p.add_argument("--scan-job-id", default="", help="Publish an existing scan instead of starting one")
-  p.add_argument("--min-severity", default="NOTE", choices=["ERROR", "WARNING", "NOTE", "NONE"],
-                 type=str.upper)
+  p.add_argument(
+      "--min-severity",
+      default="NOTE",
+      choices=["CRITICAL", "HIGH", "MEDIUM", "LOW", "ERROR", "WARNING", "NOTE", "NONE"],
+      type=str.upper,
+  )
   p.add_argument("--max-issues", type=int, default=50)
   p.add_argument("--timeout-minutes", type=int, default=330)
   p.add_argument("--no-issues", action="store_true", help="Scan + BigQuery only")
