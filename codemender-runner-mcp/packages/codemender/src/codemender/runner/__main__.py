@@ -185,6 +185,18 @@ def build_parser() -> argparse.ArgumentParser:
           f"(default: {find_diff.DEFAULT_DIFF_WORKERS})"
       ),
   )
+  find_diff_parser.add_argument(
+      "--include-hidden",
+      action="store_true",
+      default=False,
+      help="include hidden files and directories when scanning",
+  )
+  find_diff_parser.add_argument(
+      "--include-extensions",
+      default=None,
+      metavar="EXTS",
+      help="comma-separated list of file extensions to include",
+  )
   find_full_parser = subparsers.add_parser(
       "find-full",
       parents=[common],
@@ -205,6 +217,18 @@ def build_parser() -> argparse.ArgumentParser:
       default=None,
       metavar="DIR",
       help="directory to write report.sarif and report.md artifacts",
+  )
+  find_full_parser.add_argument(
+      "--include-hidden",
+      action="store_true",
+      default=False,
+      help="include hidden files and directories when scanning",
+  )
+  find_full_parser.add_argument(
+      "--include-extensions",
+      default=None,
+      metavar="EXTS",
+      help="comma-separated list of file extensions to include",
   )
   fix_parser = subparsers.add_parser(
       "fix",
@@ -282,6 +306,8 @@ def dispatch(
     out: Path | str | None = None,
     finding: Path | str | None = None,
     diff_workers: int | None = None,
+    include_hidden: bool = False,
+    include_extensions: tuple[str, ...] | str | None = None,
     auto_init: bool = True,
     emitter: EventEmitter | None = None,
 ) -> int:
@@ -335,13 +361,21 @@ def dispatch(
               base=base,
               out=out_path,
               diff_workers=diff_workers,
+              include_hidden=include_hidden,
+              include_extensions=() if include_extensions is None else include_extensions,
           ),
           adapter,
           cmd_emitter,
       )
     if command == "find-full":
       return find_diff.run(
-          find_diff.FindDiffConfig(repo=repo_path, out=out_path, full_scan=True),
+          find_diff.FindDiffConfig(
+              repo=repo_path,
+              out=out_path,
+              full_scan=True,
+              include_hidden=include_hidden,
+              include_extensions=() if include_extensions is None else include_extensions,
+          ),
           adapter,
           cmd_emitter,
       )
@@ -407,6 +441,8 @@ def main(argv: Sequence[str] | None = None) -> int:
       out=getattr(args, "out", None),
       finding=getattr(args, "finding", None),
       diff_workers=getattr(args, "diff_workers", None),
+      include_hidden=bool(getattr(args, "include_hidden", False)),
+      include_extensions=getattr(args, "include_extensions", None),
       auto_init=args.auto_init,
       emitter=emitter,
   )

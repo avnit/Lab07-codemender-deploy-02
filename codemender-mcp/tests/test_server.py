@@ -206,18 +206,17 @@ class TestBigQueryService(unittest.TestCase):
         self.assertNotIn("error", res_semicolon)
 
     def test_get_issue_details_avoids_nonexistent_id_column(self):
-        service = BigQueryService(project_id="test-project", dataset="codemender", table="findings")
-        mock_client = MagicMock()
-        mock_client.project = "test-project"
+        legacy_cols = ["finding_id", "issue_id", "repo", "severity", "status", "created_at"]
+        service, mock_client = self._service_with_columns(legacy_cols)
         mock_job = MagicMock()
         mock_job.result.return_value = [{"finding_id": "CM-0001", "issue_id": "CM-0001"}]
         mock_client.query.return_value = mock_job
-        service._client = mock_client
 
         res = service.get_issue_details("CM-0001")
         self.assertEqual(res["finding_id"], "CM-0001")
         sql_executed = mock_client.query.call_args[0][0]
         self.assertNotIn("CAST(id AS STRING)", sql_executed)
+        self.assertNotIn("CAST(wiz_issue_id AS STRING)", sql_executed)
         self.assertIn("CAST(finding_id AS STRING)", sql_executed)
         self.assertIn("CAST(issue_id AS STRING)", sql_executed)
 
@@ -301,6 +300,8 @@ class TestHttpEndpoints(unittest.TestCase):
         self.assertEqual(data["status"], "healthy")
         self.assertEqual(data["service"], "codemender-mcp-server")
         self.assertIn("runner_configured", data)
+        self.assertIn("github_token_configured", data)
+        self.assertIsInstance(data["github_token_configured"], bool)
 
     def test_root_endpoint(self):
         response = self.client.get("/")
@@ -442,6 +443,308 @@ class TestRunnerTools(unittest.TestCase):
         self.mock_service.start_find.side_effect = ServiceError("Service failed")
         res = cm_find(repo="bad/repo")
         self.assertEqual(res, {"error": "Service failed"})
+
+
+class TestUnifiedFindingsSchema(unittest.TestCase):
+    def test_finding_schema_has_38_columns_including_id(self):
+        from services.runner.store import FINDING_SCHEMA, JOB_SCHEMA, InMemoryStore
+
+        self.assertEqual(len(FINDING_SCHEMA), 38)
+        self.assertIn("id", FINDING_SCHEMA)
+        self.assertEqual(len(JOB_SCHEMA), 17)
+
+        sample_lab07_row = {
+            "event_type": "CODEMENDER_FINDING",
+            "issue_id": "CM-0001",
+            "finding_id": "CM-0001",
+            "id": "row-0001",
+            "session_id": "cm-session-mock-watchlist-0001",
+            "repository": "avnit/Lab07-CloudRun-Service-Deploy",
+            "commit_sha": "",
+            "severity": "CRITICAL",
+            "cwe_id": "CWE-89",
+            "vulnerability_type": "SQL_INJECTION",
+            "file_path": "app/db.py",
+            "line_number": 294,
+            "title": "SQL injection in search_items",
+            "description": "search_items() interpolates source parameter.",
+            "status": "OPEN",
+            "patch_ref": "",
+            "pr_url": "",
+            "wiz_issue_id": "wiz-issue-0001",
+            "message": "CodeMender finding CM-0001 (CWE-89) in app/db.py:294",
+        }
+        for col in sample_lab07_row:
+            self.assertIn(col, FINDING_SCHEMA)
+
+        store = InMemoryStore()
+        store.insert_findings([sample_lab07_row])
+        self.assertEqual(store.get_finding("wiz-issue-0001")["finding_id"], "CM-0001")
+        self.assertEqual(store.get_finding("row-0001")["finding_id"], "CM-0001")
+        store.update_finding("wiz-issue-0001", {"status": "VERIFIED"})
+        self.assertEqual(store.get_finding("CM-0001")["status"], "VERIFIED")
+
+    @patch("google.cloud.bigquery.Client")
+    def test_ensure_schema_evolves_legacy_table_and_relaxes_required(self, mock_client_cls):
+        from google.cloud import bigquery
+        from services.runner.store import BigQueryStore, FINDING_SCHEMA, JOB_SCHEMA
+
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        legacy_26_cols = [
+            "finding_id", "scan_job_id", "repo", "ref", "commit_sha", "payload_uri",
+            "fingerprint", "rule_id", "severity", "message", "file_path",
+            "start_line", "end_line", "status", "verify_status", "dismiss_reason",
+            "fix_status", "sarif", "verified_sarif", "patch", "patch_branch",
+            "patch_commit", "pr_url", "last_job_id", "created_at", "updated_at",
+        ]
+        jobs_tbl = MagicMock()
+        jobs_tbl.schema = [bigquery.SchemaField(n, t, mode="NULLABLE") for n, t in JOB_SCHEMA.items()]
+        findings_tbl = MagicMock()
+        findings_tbl.schema = [
+            bigquery.SchemaField(
+                n, FINDING_SCHEMA[n], mode=("REQUIRED" if n == "created_at" else "NULLABLE")
+            )
+            for n in legacy_26_cols
+        ]
+        mock_client.get_table.side_effect = [jobs_tbl, findings_tbl]
+
+        store = BigQueryStore("proj", "codemender", "US", findings_table="custom_findings")
+        store.ensure_schema()
+
+        mock_client.create_dataset.assert_not_called()
+        mock_client.update_table.assert_called_once_with(findings_tbl, ["schema"])
+        updated_by_name = {f.name: f for f in findings_tbl.schema}
+        self.assertEqual(updated_by_name["created_at"].mode, "NULLABLE")
+        self.assertEqual(set(updated_by_name.keys()), set(FINDING_SCHEMA.keys()))
+
+    @patch("google.cloud.bigquery.Client")
+    def test_ensure_schema_dataset_scoped_iam_handles_forbidden(self, mock_client_cls):
+        from google.cloud import bigquery
+        from google.cloud.exceptions import Forbidden, NotFound
+        from services.runner.store import BigQueryStore, FINDING_SCHEMA, JOB_SCHEMA
+
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        # 1. get_dataset raises Forbidden -> proceeds cleanly to table checks
+        mock_client.get_dataset.side_effect = Forbidden("dataset get denied")
+        jobs_tbl = MagicMock()
+        jobs_tbl.schema = [bigquery.SchemaField(n, t, mode="NULLABLE") for n, t in JOB_SCHEMA.items()]
+        findings_tbl = MagicMock()
+        findings_tbl.schema = [bigquery.SchemaField(n, t, mode="NULLABLE") for n, t in FINDING_SCHEMA.items()]
+        mock_client.get_table.side_effect = [jobs_tbl, findings_tbl]
+
+        store = BigQueryStore("proj", "codemender", "US")
+        store.ensure_schema()
+        mock_client.create_dataset.assert_not_called()
+
+        # 2. get_dataset raises NotFound + create_dataset raises Forbidden -> PermissionError
+        mock_client.get_dataset.side_effect = NotFound("missing")
+        mock_client.create_dataset.side_effect = Forbidden("no create perm")
+        with self.assertRaisesRegex(PermissionError, "bigquery.datasets.create"):
+            store.ensure_schema()
+
+    @patch("services.bigquery_service.bigquery.Client")
+    def test_bigquery_service_wiz_issue_id_and_repo_url_normalization(self, mock_bq_client):
+        mock_instance = MagicMock()
+        mock_bq_client.return_value = mock_instance
+        mock_instance.project = "test-project"
+        fields = []
+        from services.runner.store import FINDING_SCHEMA
+        for col in FINDING_SCHEMA:
+            f = MagicMock()
+            f.name = col
+            fields.append(f)
+        mock_instance.get_table.return_value.schema = fields
+
+        detail_job = MagicMock()
+        detail_job.result.return_value = [
+            {"finding_id": "CM-0001", "wiz_issue_id": "wiz-issue-0001", "severity": "CRITICAL"}
+        ]
+        summary_job = MagicMock()
+        summary_job.result.return_value = [{"total_issues": 4, "resolved_count": 0, "open_count": 4}]
+        severity_job = MagicMock()
+        severity_job.result.return_value = [{"severity": "CRITICAL", "count": 1}]
+        top_job = MagicMock()
+        top_job.result.return_value = [{"vuln_type": "SQL_INJECTION", "count": 1}]
+        mock_instance.query.side_effect = [detail_job, summary_job, severity_job, top_job]
+
+        service = BigQueryService(project_id="test-project", dataset="codemender", table="findings")
+        detail = service.get_issue_details("wiz-issue-0001")
+        self.assertEqual(detail["finding_id"], "CM-0001")
+        self.assertIn("wiz_issue_id", mock_instance.query.call_args_list[0].args[0])
+
+        summary = service.get_issues_summary(
+            repository="https://github.com/avnit/Lab07-CloudRun-Service-Deploy.git/",
+            days=3650,
+        )
+        self.assertEqual(summary["total_issues"], 4)
+        summary_call = mock_instance.query.call_args_list[1]
+        self.assertIn("created_at IS NULL", summary_call.args[0])
+        params = {p.name: p.value for p in summary_call.kwargs["job_config"].query_parameters}
+        self.assertEqual(params["repo"], "%avnit/Lab07-CloudRun-Service-Deploy%")
+
+
+class TestSecurityAndLifespan(unittest.TestCase):
+    def test_bearer_auth_and_explicit_cors_middleware(self):
+        from server import create_app
+
+        auth_app = create_app(
+            auth_token="s3cr3t-token",
+            cors_allowed_origins="https://trusted.example, https://other.example",
+        )
+        with TestClient(auth_app) as client:
+            # /healthz and OPTIONS are exempt from bearer auth
+            self.assertEqual(client.get("/healthz").status_code, 200)
+            preflight = client.options(
+                "/mcp", headers={"Origin": "https://trusted.example"}
+            )
+            self.assertEqual(preflight.status_code, 204)
+            self.assertEqual(
+                preflight.headers.get("access-control-allow-origin"),
+                "https://trusted.example",
+            )
+            self.assertEqual(
+                preflight.headers.get("access-control-allow-credentials"), "true"
+            )
+            self.assertIn("Origin", preflight.headers.get("vary", ""))
+
+            evil_preflight = client.options(
+                "/mcp", headers={"Origin": "https://evil.example"}
+            )
+            self.assertEqual(evil_preflight.status_code, 204)
+            self.assertIsNone(evil_preflight.headers.get("access-control-allow-origin"))
+            self.assertIsNone(evil_preflight.headers.get("access-control-allow-credentials"))
+
+            self.assertEqual(client.post("/mcp", json={}).status_code, 401)
+            self.assertEqual(
+                client.post(
+                    "/mcp",
+                    headers={"Authorization": "Bearer wrong"},
+                    json={},
+                ).status_code,
+                401,
+            )
+            ok_resp = client.post(
+                "/mcp",
+                headers={
+                    "Authorization": "Bearer s3cr3t-token",
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            )
+            self.assertEqual(ok_resp.status_code, 200)
+
+    def test_wildcard_cors_forbids_credentials(self):
+        from server import create_app
+
+        wildcard_app = create_app(auth_token="", cors_allowed_origins="*")
+        with TestClient(wildcard_app) as client:
+            res = client.options("/mcp", headers={"Origin": "https://any.example"})
+            self.assertEqual(res.status_code, 204)
+            self.assertEqual(res.headers.get("access-control-allow-origin"), "*")
+            self.assertIsNone(res.headers.get("access-control-allow-credentials"))
+
+    def test_lifespan_starts_runner_resume_when_k_service_set(self):
+        import os
+        import time
+        from server import create_app, settings
+
+        called = []
+        orig_project = settings.gcp_project_id
+        settings.gcp_project_id = "test-proj"
+        try:
+            with (
+                patch.dict(os.environ, {"K_SERVICE": "codemender-mcp"}),
+                patch.object(runner_manager, "get_service", side_effect=lambda: called.append(True)),
+            ):
+                with self.assertLogs("codemender-mcp-server", level="WARNING") as logs:
+                    k_app = create_app(auth_token="")
+                    with TestClient(k_app):
+                        deadline = time.monotonic() + 2.0
+                        while not called and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                self.assertTrue(called, "Expected _lifespan to invoke runner_manager.get_service()")
+                self.assertTrue(any("CM_MCP_AUTH_TOKEN" in line for line in logs.output))
+        finally:
+            settings.gcp_project_id = orig_project
+
+    def test_transport_security_none_guard(self):
+        from types import SimpleNamespace
+        from server import _configure_transport_security
+
+        # None or absent settings must not raise AttributeError
+        _configure_transport_security(SimpleNamespace(settings=SimpleNamespace(transport_security=None)))
+        _configure_transport_security(SimpleNamespace())
+
+        # Present transport_security disables DNS rebinding protection
+        ts = SimpleNamespace(enable_dns_rebinding_protection=True)
+        _configure_transport_security(SimpleNamespace(settings=SimpleNamespace(transport_security=ts)))
+        self.assertFalse(ts.enable_dns_rebinding_protection)
+
+    def test_runner_service_wrapper_get_service_is_thread_safe(self):
+        import threading
+        import time
+        from services.runner_service import RunnerServiceWrapper, settings as rs_settings
+
+        orig_project = rs_settings.gcp_project_id
+        rs_settings.gcp_project_id = "test-proj"
+        wrapper = RunnerServiceWrapper()
+        created = []
+
+        def slow_ensure_schema():
+            time.sleep(0.05)
+
+        def make_service(**kwargs):
+            svc = MagicMock()
+            svc.resume = MagicMock()
+            created.append(svc)
+            return svc
+
+        try:
+            with (
+                patch("services.runner.store.BigQueryStore") as mock_store_cls,
+                patch("services.runner.cloud.GcsTransit"),
+                patch("services.runner.cloud.CloudRunJobDispatcher"),
+                patch("services.runner_service.CodeMenderService", side_effect=make_service) as mock_svc_cls,
+            ):
+                mock_store_cls.return_value.ensure_schema.side_effect = slow_ensure_schema
+                n_threads = 6
+                barrier = threading.Barrier(n_threads)
+                results = []
+                errors = []
+                res_lock = threading.Lock()
+
+                def worker():
+                    try:
+                        barrier.wait(timeout=2.0)
+                        svc = wrapper.get_service()
+                        with res_lock:
+                            results.append(svc)
+                    except Exception as exc:
+                        with res_lock:
+                            errors.append(exc)
+
+                threads = [threading.Thread(target=worker) for _ in range(n_threads)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(results), n_threads)
+            self.assertEqual(len({id(r) for r in results}), 1)
+            self.assertEqual(mock_store_cls.return_value.ensure_schema.call_count, 1)
+            self.assertEqual(mock_svc_cls.call_count, 1)
+            created[0].resume.assert_called_once()
+
+            sentinel = MagicMock()
+            wrapper.set_service(sentinel)
+            self.assertIs(wrapper.get_service(), sentinel)
+        finally:
+            rs_settings.gcp_project_id = orig_project
 
 
 if __name__ == "__main__":

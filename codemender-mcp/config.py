@@ -63,8 +63,8 @@ class Settings(BaseSettings):
 
     # GitHub integration
     github_token: Optional[str] = Field(
-        default=os.getenv("GITHUB_TOKEN"),
-        description="GitHub token used to clone repos, push fix branches, and open pull requests."
+        default_factory=lambda: (os.getenv("GITHUB_TOKEN") or "").strip() or None,
+        description="Optional GitHub token used for private repos, fix branches, and pull requests (not required for public repo scans)."
     )
     github_api_url: str = Field(
         default=os.getenv("GITHUB_API_URL", "https://api.github.com"),
@@ -90,6 +90,14 @@ class Settings(BaseSettings):
     port: int = Field(
         default=int(os.getenv("PORT", "8080")),
         description="Port for Cloud Run (Cloud Run sets the PORT env var)."
+    )
+    cm_mcp_auth_token: Optional[str] = Field(
+        default_factory=lambda: (os.getenv("CM_MCP_AUTH_TOKEN") or "").strip() or None,
+        description="Optional static bearer token required on MCP HTTP requests."
+    )
+    cors_allowed_origins: str = Field(
+        default_factory=lambda: os.getenv("CORS_ALLOWED_ORIGINS", "*"),
+        description="Comma-separated allowed CORS origins (default '*', no credentials)."
     )
     
     # Query limits

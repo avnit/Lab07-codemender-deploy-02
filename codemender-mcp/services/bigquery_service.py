@@ -1,7 +1,9 @@
 import datetime
 import decimal
 import logging
+import os
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from google.cloud import bigquery
@@ -18,12 +20,196 @@ logger = logging.getLogger(__name__)
 # (services/runner/store.py: FINDING_SCHEMA). The later names are accepted so a
 # table created with the older issue-style layout can still be queried.
 FIELD_COLUMNS: Dict[str, Tuple[str, ...]] = {
-    "id": ("finding_id", "issue_id", "id"),
+    "id": ("finding_id", "issue_id", "wiz_issue_id", "id"),
     "repository": ("repo", "repository"),
     "vulnerability_type": ("rule_id", "vulnerability_type", "cwe_id"),
     "session_id": ("scan_job_id", "last_job_id", "session_id"),
-    "search": ("message", "title", "description", "file_path", "rule_id"),
+    "search": (
+        "message",
+        "title",
+        "description",
+        "file_path",
+        "rule_id",
+        "cwe_id",
+        "vulnerability_type",
+        "wiz_issue_id",
+    ),
 }
+
+_DISALLOWED_SQL_KEYWORDS = (
+    "DELETE",
+    "UPDATE",
+    "INSERT",
+    "DROP",
+    "ALTER",
+    "CREATE",
+    "TRUNCATE",
+    "MERGE",
+    "GRANT",
+    "CALL",
+    "EXECUTE",
+    "EXPORT",
+    "LOAD",
+    "DECLARE",
+    "SET",
+    "REVOKE",
+    "BEGIN",
+)
+_DISALLOWED_SQL_RE = re.compile(
+    r"\b(?:" + "|".join(_DISALLOWED_SQL_KEYWORDS) + r")\b", re.IGNORECASE
+)
+
+
+def _normalize_repo_filter(repo: str) -> str:
+    """Normalizes a GitHub URL or `owner/repo` string for LIKE filtering."""
+    norm = repo.strip()
+    for prefix in ("https://github.com/", "http://github.com/", "git@github.com:"):
+        if norm.lower().startswith(prefix):
+            norm = norm[len(prefix):]
+            break
+    norm = norm.strip("/")
+    if norm.lower().endswith(".git"):
+        norm = norm[:-4].strip("/")
+    return norm or repo.strip()
+
+
+def _scan_read_only_sql(query: str) -> Tuple[str, bool, Optional[int]]:
+    """Single-pass lexical scanner for BigQuery read-only SQL queries.
+
+    Strips comments, quoted string/byte literals (including triple-quoted and
+    raw/byte literals), and backtick identifiers while tracking parenthesis
+    depth. Returns `(stripped_sql, has_outer_limit, trailing_semicolon_idx)`.
+    """
+    n = len(query)
+    i = 0
+    depth = 0
+    stripped_chars: List[str] = []
+    depth0_chars: List[str] = []
+    semi_positions: List[int] = []
+
+    def _emit(ch: str, at_depth0: bool) -> None:
+        stripped_chars.append(ch)
+        depth0_chars.append(ch if at_depth0 else " ")
+
+    while i < n:
+        ch = query[i]
+
+        # Line comments: -- ... or # ... (terminated by \n, \r, or \r\n per GoogleSQL)
+        if (ch == "-" and i + 1 < n and query[i + 1] == "-") or ch == "#":
+            end = i
+            while end < n and query[end] not in ("\n", "\r"):
+                end += 1
+            if end < n and query[end] == "\r" and end + 1 < n and query[end + 1] == "\n":
+                i = end + 2
+            else:
+                i = n if end == n else end + 1
+            _emit(" ", depth == 0)
+            continue
+
+        # Block comments: /* ... */
+        if ch == "/" and i + 1 < n and query[i + 1] == "*":
+            end = query.find("*/", i + 2)
+            if end == -1:
+                raise ValueError("Unterminated block comment in SQL query.")
+            i = end + 2
+            _emit(" ", depth == 0)
+            continue
+
+        # Optional r/b/rb/br literal prefix when not attached to an identifier
+        prev_is_ident = bool(
+            i > 0 and (query[i - 1].isalnum() or query[i - 1] == "_")
+        )
+        prefix_len = 0
+        if not prev_is_ident:
+            two = query[i : i + 2].lower()
+            if two in ("rb", "br") and i + 2 < n and query[i + 2] in ("'", '"'):
+                prefix_len = 2
+            elif ch.lower() in ("r", "b") and i + 1 < n and query[i + 1] in ("'", '"'):
+                prefix_len = 1
+
+        if prefix_len or ch in ("'", '"'):
+            quote_start = i + prefix_len
+            quote_char = query[quote_start]
+            if query[quote_start : quote_start + 3] == quote_char * 3:
+                delim = quote_char * 3
+                j = quote_start + 3
+            else:
+                delim = quote_char
+                j = quote_start + 1
+
+            closed = False
+            while j < n:
+                # GoogleSQL recognizes backslash escapes (\', \", \\) inside r/rb/br literals too.
+                if query[j] == "\\":
+                    j += 2
+                    continue
+                if query.startswith(delim, j):
+                    j += len(delim)
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                raise ValueError("Unterminated string literal in SQL query.")
+            i = j
+            _emit(" ", depth == 0)
+            continue
+
+        # Backtick-quoted identifier: `...`
+        if ch == "`":
+            j = i + 1
+            closed = False
+            while j < n:
+                if query[j] == "\\":
+                    j += 2
+                    continue
+                if query[j] == "`":
+                    j += 1
+                    closed = True
+                    break
+                j += 1
+            if not closed:
+                raise ValueError("Unterminated backtick identifier in SQL query.")
+            i = j
+            for tok_ch in " _id_ ":
+                _emit(tok_ch, depth == 0)
+            continue
+
+        if ch == "(":
+            _emit("(", depth == 0)
+            depth += 1
+            i += 1
+            continue
+
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unbalanced parentheses in SQL query.")
+            _emit(")", depth == 0)
+            i += 1
+            continue
+
+        if ch == ";":
+            semi_positions.append(i)
+
+        _emit(ch, depth == 0)
+        i += 1
+
+    if depth != 0:
+        raise ValueError("Unbalanced parentheses in SQL query.")
+
+    stripped = "".join(stripped_chars).strip()
+    trailing_semi_idx: Optional[int] = None
+    if stripped.endswith(";"):
+        stripped = stripped[:-1].rstrip()
+        if semi_positions:
+            trailing_semi_idx = semi_positions[-1]
+
+    if ";" in stripped:
+        raise ValueError("Multiple SQL statements (semicolons) are disallowed.")
+
+    depth0_sql = "".join(depth0_chars)
+    has_outer_limit = bool(re.search(r"\bLIMIT\s+\d+", depth0_sql, re.IGNORECASE))
+    return stripped, has_outer_limit, trailing_semi_idx
 
 # Statuses that mean a finding needs no further work. In the table `cm_find`
 # writes, VERIFIED means "confirmed exploitable", so it counts as open.
@@ -82,12 +268,33 @@ class BigQueryService:
         project_id: Optional[str] = None,
         dataset: Optional[str] = None,
         table: Optional[str] = None,
+        columns_cache_ttl: Optional[float] = None,
     ):
         self.project_id = project_id or settings.gcp_project_id
         self.dataset = dataset or settings.bq_dataset
         self.table = table or settings.bq_table
         self._client: Optional[bigquery.Client] = None
-        self._columns_cache: Dict[str, List[str]] = {}
+        self._columns_cache: Dict[str, Tuple[List[str], float]] = {}
+        if columns_cache_ttl is None:
+            raw_ttl = os.getenv("BQ_COLUMNS_CACHE_TTL", "300.0")
+            try:
+                self._columns_cache_ttl = float(raw_ttl)
+            except ValueError:
+                self._columns_cache_ttl = 300.0
+        else:
+            self._columns_cache_ttl = float(columns_cache_ttl)
+
+    def invalidate_columns_cache(
+        self, dataset: Optional[str] = None, table: Optional[str] = None
+    ) -> None:
+        """Clears cached table schema entries (all entries or a single table)."""
+        if dataset is None and table is None:
+            self._columns_cache.clear()
+            return
+        project = self._client.project if self._client is not None else self.project_id
+        ds = dataset or self.dataset
+        tb = table or self.table
+        self._columns_cache.pop(f"{project}.{ds}.{tb}", None)
 
     @property
     def client(self) -> bigquery.Client:
@@ -104,15 +311,21 @@ class BigQueryService:
         return f"`{project}.{self.dataset}.{self.table}`"
 
     def _table_columns(self, ds: str, tb: str) -> List[str]:
-        """Column names of the target table, cached per table.
+        """Column names of the target table, cached per table up to TTL.
 
         Raises NotFound if the table does not exist. If the schema cannot be
-        read for any other reason, assumes the layout `cm_find` writes.
+        read for any other reason, assumes the layout `cm_find` writes without
+        writing to cache.
         """
         key = f"{self.client.project}.{ds}.{tb}"
-        cached = self._columns_cache.get(key)
-        if cached is not None:
-            return cached
+        now = time.monotonic()
+        if self._columns_cache_ttl > 0:
+            entry = self._columns_cache.get(key)
+            if entry is not None:
+                cols, expires_at = entry
+                if now < expires_at:
+                    return cols
+                self._columns_cache.pop(key, None)
         try:
             columns = [str(field.name) for field in self.client.get_table(key).schema]
         except NotFound:
@@ -122,7 +335,8 @@ class BigQueryService:
             return list(FINDING_SCHEMA)
         if not columns:
             return list(FINDING_SCHEMA)
-        self._columns_cache[key] = columns
+        if self._columns_cache_ttl > 0:
+            self._columns_cache[key] = (columns, now + self._columns_cache_ttl)
         return columns
 
     @staticmethod
@@ -236,8 +450,9 @@ class BigQueryService:
             return "(" + " OR ".join(template.format(e) for e in exprs) + ")"
 
         if repository:
+            norm_repo = _normalize_repo_filter(repository)
             where_clauses.append(any_of(repo_exprs, "LOWER({}) LIKE LOWER(@repository)"))
-            query_params.append(bigquery.ScalarQueryParameter("repository", "STRING", f"%{repository}%"))
+            query_params.append(bigquery.ScalarQueryParameter("repository", "STRING", f"%{norm_repo}%"))
 
         if vulnerability_type:
             where_clauses.append(any_of(vuln_exprs, "LOWER({}) LIKE LOWER(@vuln_type)"))
@@ -374,15 +589,17 @@ class BigQueryService:
             return {"error": str(e)}
 
         if repository:
+            norm_repo = _normalize_repo_filter(repository)
             where_clauses.append(
                 "(" + " OR ".join(f"LOWER({e}) LIKE LOWER(@repo)" for e in repo_exprs) + ")"
             )
-            params.append(bigquery.ScalarQueryParameter("repo", "STRING", f"%{repository}%"))
+            params.append(bigquery.ScalarQueryParameter("repo", "STRING", f"%{norm_repo}%"))
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}"
         resolved_sql = ", ".join(f"'{st}'" for st in RESOLVED_STATUSES)
         not_open_sql = ", ".join(f"'{st}'" for st in NOT_OPEN_STATUSES)
-        vuln_sql = f"COALESCE({', '.join(vuln_exprs)}, 'Unknown')"
+        vuln_non_empty = ", ".join(f"NULLIF(TRIM({e}), '')" for e in vuln_exprs)
+        vuln_sql = f"COALESCE({vuln_non_empty}, 'Unknown')"
 
         sql = f"""
             WITH base AS (
@@ -446,46 +663,28 @@ class BigQueryService:
 
     def execute_read_query(self, query: str, limit: int = 50) -> Dict[str, Any]:
         """Execute a safe, custom read-only SQL query against BigQuery.
-        
+
         Enforces read-only safety by validating statements and restricting row output.
         """
         limit = min(max(1, limit), settings.max_query_limit)
         cleaned = query.strip()
 
-        # Security check: must start with SELECT or WITH (ignoring comments)
-        # Strip comments first to find the actual starting statement
-        starting_check = re.sub(r"--.*$", "", cleaned, flags=re.MULTILINE)
-        starting_check = re.sub(r"/\*.*?\*/", "", starting_check, flags=re.DOTALL).strip()
-        if not re.match(r"^(SELECT|WITH)\b", starting_check, re.IGNORECASE):
-            return {
-                "error": "Only read-only SELECT or WITH statements are permitted."
-            }
+        try:
+            stripped, has_outer_limit, trailing_semi_idx = _scan_read_only_sql(cleaned)
+        except ValueError as exc:
+            return {"error": str(exc)}
 
-        # Safe keyword parsing: Strip comments and string literals first to prevent
-        # false positives (keywords inside strings/comments) and prevent bypasses.
-        # -- single line comments
-        no_comments = re.sub(r"--.*$", "", cleaned, flags=re.MULTILINE)
-        # /* multi-line comments */
-        no_comments = re.sub(r"/\*.*?\*/", "", no_comments, flags=re.DOTALL)
-        
-        # Strip string literals (both single and double quotes, handling escaped quotes)
-        no_strings = re.sub(r"'(?:[^'\\]|\\.)*'", " ", no_comments)
-        no_strings = re.sub(r'"(?:[^"\\]|\\.)*"', " ", no_strings)
+        if not re.match(r"^(?:SELECT|WITH)\b", stripped, re.IGNORECASE):
+            return {"error": "Only read-only SELECT or WITH statements are permitted."}
 
-        # Check for disallowed DML/DDL keywords on the stripped SQL text
-        disallowed_keywords = [
-            r"\bDELETE\b", r"\bUPDATE\b", r"\bINSERT\b", r"\bDROP\b",
-            r"\bALTER\b", r"\bCREATE\b", r"\bTRUNCATE\b", r"\bMERGE\b", r"\bGRANT\b"
-        ]
-        for pattern in disallowed_keywords:
-            if re.search(pattern, no_strings, re.IGNORECASE):
-                return {"error": f"Query contains disallowed keyword matching {pattern}."}
+        match = _DISALLOWED_SQL_RE.search(stripped)
+        if match:
+            return {"error": f"Query contains disallowed keyword matching {match.group(0).upper()}."}
 
-        # Remove trailing semicolon safely before appending LIMIT
-        cleaned = re.sub(r";\s*$", "", cleaned)
+        if trailing_semi_idx is not None:
+            cleaned = (cleaned[:trailing_semi_idx] + cleaned[trailing_semi_idx + 1 :]).rstrip()
 
-        # Enforce limit if not already present (checking no_strings to be safe)
-        if not re.search(r"\bLIMIT\s+\d+", no_strings, re.IGNORECASE):
+        if not has_outer_limit:
             cleaned = f"{cleaned}\nLIMIT {limit}"
 
         try:

@@ -2,6 +2,8 @@
 
 This guide provides step-by-step instructions to deploy, configure, and validate the **Code Mender Security MCP Server** on **Google Cloud Run**, connect it to **BigQuery**, **Cloud Logging**, and **Cloud Run Jobs**, and integrate it with **Gemini Enterprise**, **Claude Desktop**, **Cursor**, or **Jetski**.
 
+Deployment is **Wiz-free** (Wiz integration was removed from `codemender-mcp`).
+
 ---
 
 ## 1. Architecture & Execution Flow
@@ -10,16 +12,17 @@ This guide provides step-by-step instructions to deploy, configure, and validate
 flowchart LR
     subgraph Clients["MCP Clients"]
         GE["Gemini Enterprise\n(Streamable HTTP /mcp)"]
-        CD["Claude / Cursor / Jetski\n(SSE /sse & /messages)"]
+        CD["Claude / Cursor / Jetski\n(SSE /sse & /messages or /mcp)"]
     end
 
-    subgraph CloudRun["GCP Cloud Run Service (codemender-mcp-server)"]
+    subgraph CloudRun["GCP Cloud Run Service (codemender-mcp)"]
+        AUTH["BearerAuthMiddleware\n(CM_MCP_AUTH_TOKEN)"]
         MW["MCPCompatibilityMiddleware\n(CORS, OPTIONS 204, Accept Norm)"]
         MCP["FastMCP Stateless Server"]
         RS["Runner Service"]
         BQS["BigQuery Service"]
         LS["Cloud Logging Service"]
-        MW --> MCP
+        AUTH --> MW --> MCP
         MCP --> RS
         MCP --> BQS
         MCP --> LS
@@ -36,42 +39,42 @@ flowchart LR
     end
 
     subgraph DataPlane["Security Data & Telemetry Plane"]
-        BQ[("BigQuery\n(codemender.findings)")]
+        BQ[("BigQuery\n(codemender.jobs & findings)")]
         CL[("Cloud Logging\n(Sandbox & Job Traces)")]
         RS -->|5. Ingest Findings & Patches| BQ
-        BQS -->|Parameterized Read Queries| BQ
-        LS -->|Log Filter Queries| CL
+        BQS -->|Read-Only SQL & Schema Queries| BQ
+        LS -->|Escaped Log Filter Queries| CL
     end
 
-    GE -->|HTTPS POST /mcp| MW
-    CD -->|HTTPS GET /sse| MW
+    GE -->|HTTPS POST /mcp| AUTH
+    CD -->|HTTPS GET /sse or POST /mcp| AUTH
 ```
 
 ### Capabilities Overview (14 Tools)
 
 | Category | Tools | Purpose |
 | :--- | :--- | :--- |
-| **Code Mender Execution (Find & Fix)** | `cm_find`, `cm_validate`, `cm_fix`, `cm_apply_patch`, `cm_job_status`, `cm_list_findings`, `cm_get_finding` | Clone repositories, dispatch isolated Cloud Run Jobs to find vulnerabilities, verify exploitability, generate unified diff patches, ingest into BigQuery, and open GitHub PRs. |
-| **BigQuery Findings & Analytics** | `list_codemender_issues`, `get_issue_details`, `get_issues_summary`, `get_bigquery_schema`, `query_codemender_bigquery` | Filter findings by severity/CWE/repo, inspect remediation patches, compute executive summaries, and run read-only SQL queries. |
-| **Cloud Logging Diagnostics** | `get_issue_logs`, `search_codemender_logs` | Correlate finding IDs and session IDs with compiler outputs, sandbox violations, and execution trace logs. |
+| **Code Mender Execution (Find & Fix)** | `cm_find`, `cm_validate`, `cm_fix`, `cm_apply_patch`, `cm_job_status`, `cm_list_findings`, `cm_get_finding` | Clone repositories, dispatch isolated Cloud Run Jobs to find vulnerabilities (including partial SARIF on `cm` exit `50`), verify exploitability (with SARIF synthesis for legacy rows), generate unified diff patches, ingest into BigQuery, and open GitHub PRs. |
+| **BigQuery Findings & Analytics** | `list_codemender_issues`, `get_issue_details`, `get_issues_summary`, `get_bigquery_schema`, `query_codemender_bigquery` | Filter findings by severity/CWE/repo (with GitHub URL normalization and alias lookup), inspect remediation patches, compute executive summaries, and run read-only `SELECT`/`WITH` SQL queries. |
+| **Cloud Logging Diagnostics** | `get_issue_logs`, `search_codemender_logs` | Correlate finding IDs and session IDs with compiler outputs, sandbox violations, and execution trace logs using escaped filter predicates and validated RFC 3339 timestamps. |
 
 ---
 
 ## 2. Prerequisites
 
 Before deploying, ensure you have:
-1. **Google Cloud SDK (`gcloud`)** and **`bq` CLI** installed and authenticated.
+1. **Google Cloud SDK (`gcloud`)**, **`bq` CLI**, and **`python3`** installed and authenticated.
 2. **A GCP Project** with billing enabled.
 3. **IAM Permissions** for the deploying administrator:
    - `roles/run.admin`
    - `roles/iam.serviceAccountAdmin`
    - `roles/resourcemanager.projectIamAdmin`
    - `roles/cloudbuild.builds.editor`
-   - `roles/secretmanager.admin` (if using `GITHUB_TOKEN`)
+   - `roles/secretmanager.admin` (for `GITHUB_TOKEN` and `CM_MCP_AUTH_TOKEN`)
    - `roles/bigquery.admin`
    - `roles/storage.admin`
 4. **Optional Credentials**:
-   - **GitHub Personal Access Token (`GITHUB_TOKEN`)**: Classic token with `repo` scope (or fine-grained token with `Contents: Read & Write` and `Pull requests: Read & Write`) to allow `cm_fix` to push branches and open PRs.
+   - **GitHub Personal Access Token (`GITHUB_TOKEN`)**: Classic token with `repo` scope (or fine-grained token with `Contents: Read & Write` and `Pull requests: Read & Write`) to clone private repos and allow `cm_fix` to push branches and open PRs. Existing Secret Manager secrets (`github-token`, `github-mcp-pat`, or `codemender-github-token`) are reused automatically if present.
 
 ---
 
@@ -79,8 +82,8 @@ Before deploying, ensure you have:
 
 ### Step 3.1: Clone the Repository
 ```bash
-git clone https://github.com/avnit/codemender-mcp.git
-cd codemender-mcp
+git clone https://github.com/avnit/Lab07-codemender-deploy-02.git
+cd Lab07-codemender-deploy-02
 ```
 
 ### Step 3.2: Set Your GCP Project and Region
@@ -92,11 +95,15 @@ gcloud config set project "${PROJECT_ID}"
 gcloud config set run/region "${REGION}"
 ```
 
-### Step 3.3: Create BigQuery Dataset & GCS Transit Bucket
-The server automatically creates and migrates the `findings` and `jobs` tables inside BigQuery on startup, provided the dataset exists:
+### Step 3.3: BigQuery Dataset, Schema & GCS Transit Bucket
+Both [`../deploy.sh`](../deploy.sh) (repo root) and [`deploy.sh`](deploy.sh) (`codemender-mcp/`) create and reconcile these resources automatically using `bq --headless </dev/null`:
+- **BigQuery tables:** `jobs` (17 `NULLABLE` columns) and `${BQ_TABLE}` (default `findings`, 38 `NULLABLE` columns defined in [`services/runner/store.py`](services/runner/store.py), relaxing any legacy `REQUIRED` columns such as `created_at`).
+- **Dataset-scoped IAM:** Grants `roles/bigquery.dataEditor` scoped to `${PROJECT_ID}.${BQ_DATASET}` (plus project `roles/bigquery.jobUser`). When deploying manually under dataset-scoped IAM, pre-create the dataset first so `BigQueryStore.ensure_schema()` can probe `get_dataset()` without needing project-wide `bigquery.datasets.create`.
+
+Manual pre-creation (only needed when bypassing `deploy.sh`):
 ```bash
 # 1. Create the BigQuery dataset
-bq --location=US mk -d "${PROJECT_ID}:codemender" || true
+bq --headless --location=US mk -d "${PROJECT_ID}:codemender" </dev/null || true
 
 # 2. Create the GCS transit bucket for code snapshots and SARIF artifacts
 gcloud storage buckets create "gs://codemender-reports-${PROJECT_ID}" \
@@ -105,22 +112,23 @@ gcloud storage buckets create "gs://codemender-reports-${PROJECT_ID}" \
   --uniform-bucket-level-access || true
 ```
 
-### Step 3.4: Configure `.env`
+### Step 3.4: Configure `codemender-mcp/.env`
 Copy the template and populate your environment values:
 ```bash
-cp .env.example .env
+cp codemender-mcp/.env.example codemender-mcp/.env
 ```
 
-Edit `.env`:
+Edit `codemender-mcp/.env`:
 ```ini
 # --- Google Cloud ---
 GCP_PROJECT_ID=your-gcp-project-id
+GCP_REGION=us-central1
 REGION=us-central1
-SERVICE_NAME=codemender-mcp-server
 
-# --- BigQuery (Code Mender findings) ---
+# --- BigQuery (Code Mender findings & jobs) ---
 BQ_DATASET=codemender
 BQ_TABLE=findings
+BQ_LOCATION=US
 
 # --- Cloud Logging ---
 LOG_NAME_FILTER=codemender
@@ -129,40 +137,50 @@ LOG_NAME_FILTER=codemender
 CM_RUNNER_JOB_NAME=codemender-runner
 CM_REPORTS_BUCKET=codemender-reports-your-gcp-project-id
 CM_DEFAULT_PATCH_MODE=pr
-GITHUB_TOKEN=ghp_your_github_token_here
+GITHUB_TOKEN=
 GITHUB_API_URL=https://api.github.com
-GIT_AUTHOR_NAME=CodeMender
+GIT_AUTHOR_NAME=CodeMender Bot
 GIT_AUTHOR_EMAIL=codemender-bot@users.noreply.github.com
+
+# --- HTTP Auth, CORS & Scaling ---
+CM_MCP_AUTH_TOKEN=
+CORS_ALLOWED_ORIGINS=*
+MCP_MIN_INSTANCES=1
 ```
 
 ---
 
 ## 4. Deploying to Google Cloud Run
 
-### Option A: Automated Turnkey Deployment (Recommended)
+### Option A: Unified Root Deployment (`./deploy.sh`, Recommended)
 
-Run the included deployment script, which reads `.env`, enables APIs, provisions the `codemender-mcp-sa` service account with least-privilege IAM roles, stores secrets in Secret Manager, re-enables the Cloud Build service account if disabled, and deploys the service:
+Run the root deployment script from the repository root (`Lab07-codemender-deploy-02/`). It reads `codemender-mcp/.env`, enables required APIs, reconciles BigQuery `jobs` + `${BQ_TABLE}` with `--headless </dev/null`, provisions dataset-scoped IAM, reuses `github-token` / `github-mcp-pat` / `codemender-github-token` if present, builds images, and deploys `codemender-runner` (Cloud Run Job), `codemender-runner-mcp`, and `codemender-mcp` (`MCP_MIN_INSTANCES=1`, `--no-cpu-throttling`, `--cpu-boost`):
 
 ```bash
-./deploy_cloud_run.sh -p "${PROJECT_ID}" -r "${REGION}"
+./deploy.sh -p "${PROJECT_ID}" -r "${REGION}"
+# Or deploy only codemender-mcp:
+./deploy.sh -p "${PROJECT_ID}" -r "${REGION}" --only mcp
 ```
 
 > [!TIP]
-> If you are connecting from a client that does not inject GCP IAM identity tokens (or during initial sandbox testing in Gemini Enterprise), you can pass `--allow-unauthenticated`:
+> To allow public ingress without Cloud Run IAM (for example, for Gemini Enterprise with static bearer auth), pass `--allow-unauthenticated`:
 > ```bash
-> ./deploy_cloud_run.sh -p "${PROJECT_ID}" -r "${REGION}" --allow-unauthenticated
+> ./deploy.sh -p "${PROJECT_ID}" -r "${REGION}" --allow-unauthenticated
 > ```
+> In public mode, `deploy.sh` generates/reuses Secret Manager secret `codemender-mcp-auth-token`, mounts `CM_MCP_AUTH_TOKEN` on **both** `codemender-runner-mcp` and `codemender-mcp`, and automatically retries with `--no-invoker-iam-check` if a Domain Restricted Sharing Organization Policy blocks `allUsers`.
 
-### Option B: Deploying the `codemender-runner` Cloud Run Job
+### Option B: Standalone Subproject Deployment (`codemender-mcp/deploy.sh`)
 
-To execute live scans (`cm_find`), exploitability checks (`cm_validate`), and patch generation (`cm_fix`), the MCP server triggers a Cloud Run Job named `codemender-runner`.
+To deploy only from `codemender-mcp/` (zero Terraform and zero `--github-owner`), run [`deploy.sh`](deploy.sh). It auto-detects `../codemender-runner-mcp` (or pass `--runner-dir`), builds the `codemender-runner` Job and the non-root `codemender-mcp` container (`USER appuser`), configures dataset-scoped BigQuery IAM and `jobs` + `${BQ_TABLE}`, sets `MCP_MIN_INSTANCES=1`, and supports `--allow-unauthenticated` with `CM_MCP_AUTH_TOKEN` and `--no-invoker-iam-check` fallback:
 
-If the `codemender-runner` job is not yet deployed in your project, deploy it from the [codemender-runner-mcp](https://github.com/avnit/codemender-runner-mcp) repository (`deploy.sh` automatically installs Terraform in Cloud Shell if the stub is detected, infers `github_owner` from the git origin, and falls back to `--private` IAM invoker mode if Argolis Organization Policy blocks `allUsers`):
 ```bash
-git clone https://github.com/avnit/codemender-runner-mcp.git
-cd codemender-runner-mcp
-./deploy.sh --project "${PROJECT_ID}" --region "${REGION}"
+cd codemender-mcp
+./deploy.sh -p "${PROJECT_ID}" -r "${REGION}" -s codemender-mcp
+# Or preview without mutating GCP resources:
+./deploy.sh -p "${PROJECT_ID}" -r "${REGION}" -s codemender-mcp --dry-run
 ```
+
+*(Note: By default `codemender-mcp/deploy.sh` names the service `codemender-mcp-server` unless `-s codemender-mcp` or `SERVICE_NAME=codemender-mcp` is set; root `../deploy.sh` defaults the service name to `codemender-mcp`.)*
 
 ---
 
@@ -170,21 +188,25 @@ cd codemender-runner-mcp
 
 Once deployed, run the following verification suite to confirm every layer of the stack is working properly.
 
-### Step 5.1: Export Service URL & Identity Token
+### Step 5.1: Export Service URL & Auth Token
 ```bash
-export SERVICE_URL=$(gcloud run services describe codemender-mcp-server \
+export SERVICE_NAME="codemender-mcp"   # or codemender-mcp-server if deployed with codemender-mcp/deploy.sh defaults
+export SERVICE_URL=$(gcloud run services describe "${SERVICE_NAME}" \
   --region="${REGION}" \
   --project="${PROJECT_ID}" \
   --format='value(status.url)')
 
+# For IAM-authenticated mode (default):
 export TOKEN=$(gcloud auth print-identity-token)
+# For --allow-unauthenticated public mode (bearer token protected by BearerAuthMiddleware):
+# export TOKEN=$(gcloud secrets versions access latest --secret=codemender-mcp-auth-token --project="${PROJECT_ID}")
 
 echo "Service URL: ${SERVICE_URL}"
 ```
 
 ### Step 5.2: Verify Health & Service Metadata
 ```bash
-# 1. Health probe (/healthz)
+# 1. Health probe (/healthz; exempt from BearerAuthMiddleware, requires identity token in IAM mode)
 curl -s -H "Authorization: Bearer ${TOKEN}" "${SERVICE_URL}/healthz" | jq
 
 # Expected output:
@@ -202,7 +224,7 @@ curl -s -H "Authorization: Bearer ${TOKEN}" "${SERVICE_URL}/" | jq
 ```
 
 ### Step 5.3: Verify Gemini Enterprise HTTP Transport Compatibility
-Gemini Enterprise and browser-based MCP gateways send `OPTIONS` preflight, `HEAD` probes, `DELETE` session-termination requests, and `Accept: application/json` headers. Verify none return `405 Method Not Allowed` or `406 Not Acceptable`:
+Gemini Enterprise and browser-based MCP gateways send `OPTIONS` preflight, `HEAD` probes, `DELETE` session-termination requests, and `Accept: application/json` headers. By default `CORS_ALLOWED_ORIGINS=*` omits `Access-Control-Allow-Credentials`; set comma-separated origins in `CORS_ALLOWED_ORIGINS` when credentialed cross-origin requests are needed:
 
 ```bash
 # Test OPTIONS preflight (Expect HTTP 204)
@@ -271,11 +293,11 @@ curl -s -X POST "${SERVICE_URL}/mcp" \
     "params": {
       "name": "query_codemender_bigquery",
       "arguments": {
-        "sql_query": "DROP TABLE `codemender.findings`"
+        "query": "DROP TABLE `codemender.findings`"
       }
     }
   }'
-# Expected: {"error": "Only read-only SELECT or WITH queries are allowed."}
+# Expected: {"error": "Only read-only SELECT or WITH statements are permitted."}
 ```
 
 ### Step 5.6: Test End-to-End Scan, Validation & Fix (`cm_find` -> `cm_fix`)
@@ -364,8 +386,8 @@ When registering the custom MCP Action in Gemini Enterprise:
 - **Server URL**: `https://<YOUR_CLOUD_RUN_SERVICE_URL>/mcp` (or `https://<YOUR_CLOUD_RUN_SERVICE_URL>/`)
 - **Transport**: Streamable HTTP
 - **Authentication**:
-  - If deployed with `--allow-unauthenticated`: Select **No Authentication** (or Bearer Token if behind an authenticating proxy).
-  - If deployed with IAM authentication: Configure OIDC / Service Account token authentication and grant `roles/run.invoker` to the Gemini Enterprise service agent.
+  - If deployed with `--allow-unauthenticated`: Configure **Bearer Token** authentication with the `CM_MCP_AUTH_TOKEN` value from Secret Manager (`codemender-mcp-auth-token`).
+  - If deployed with IAM authentication: Configure OIDC / Service Account token authentication and grant `roles/run.invoker` to the Gemini Enterprise service agent (`deploy.sh` auto-detects project Discovery Engine / Vertex AI service agents).
 
 ### B. Claude Desktop / Cursor / Jetski (Direct HTTPS)
 Add the following to your `mcp.json` or `claude_desktop_config.json`:
@@ -373,9 +395,9 @@ Add the following to your `mcp.json` or `claude_desktop_config.json`:
 {
   "mcpServers": {
     "codemender": {
-      "url": "https://<YOUR_CLOUD_RUN_SERVICE_URL>/sse",
+      "url": "https://<YOUR_CLOUD_RUN_SERVICE_URL>/mcp",
       "headers": {
-        "Authorization": "Bearer <YOUR_GCLOUD_IDENTITY_TOKEN>"
+        "Authorization": "Bearer <YOUR_GCLOUD_IDENTITY_OR_CM_MCP_AUTH_TOKEN>"
       }
     }
   }
@@ -383,32 +405,34 @@ Add the following to your `mcp.json` or `claude_desktop_config.json`:
 ```
 
 ### C. Local Proxy Mode (Automatic IAM Token Refresh)
-To avoid manually refreshing short-lived `gcloud` identity tokens locally, run the Cloud Run local proxy:
+To avoid manually refreshing short-lived `gcloud` identity tokens locally in IAM-only mode, run the Cloud Run local proxy:
 ```bash
-gcloud run services proxy codemender-mcp-server \
+gcloud run services proxy "${SERVICE_NAME}" \
   --region="${REGION}" \
   --project="${PROJECT_ID}" \
   --port=8080
 ```
-Then point your local MCP client to `http://localhost:8080/sse` (or `http://localhost:8080/mcp`) with no `Authorization` header required.
+Then point your local MCP client to `http://localhost:8080/mcp` (or `http://localhost:8080/sse`) with no `Authorization` header required (unless `CM_MCP_AUTH_TOKEN` is also set).
 
 ---
 
 ## 7. Running Local Development & Unit Tests
 
-To run the test suite locally (302 unit tests covering SARIF parsing, git snapshotting, BigQuery store, and FastMCP HTTP routes):
+Run the unit test suite locally from `codemender-mcp/` using [`requirements-dev.txt`](requirements-dev.txt):
 
 ```bash
+cd codemender-mcp
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-pip install pytest httpx
+pip install -r requirements-dev.txt
 
-# Run all tests
-pytest -v
+# Run all codemender-mcp unit tests (matches .github/workflows/ci.yml)
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 PYTHONPATH=. \
+  pytest tests services/runner codemender -v
 
 # Run only MCP server & HTTP endpoint tests
-pytest -v tests/test_server.py
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 PYTHONPATH=. \
+  pytest tests/test_server.py -v
 ```
 
 ---
@@ -417,7 +441,9 @@ pytest -v tests/test_server.py
 
 | Symptom / Error | Root Cause | Resolution |
 | :--- | :--- | :--- |
-| `ERROR: (gcloud.run.deploy) Could not build the function due to disabled service account ...-compute@developer.gserviceaccount.com` | The Default Compute Engine Service Account used by Cloud Build is disabled in the project. | `./deploy_cloud_run.sh` automatically re-enables it, or run:<br>`gcloud iam service-accounts enable <PROJECT_NUMBER>-compute@developer.gserviceaccount.com` |
-| `ModuleNotFoundError: No module named 'mcp.server.fastmcp'` | `mcp` SDK 2.x was installed instead of 1.x. | Ensure `requirements.txt` pins `mcp>=1.2.0,<2.0.0`. |
-| `Client error '405 Method Not Allowed'` or `Session terminated` in Gemini Enterprise | Client sends `OPTIONS`, `DELETE`, or `POST` to `/sse` or `/mcp`. | Resolved by `MCPCompatibilityMiddleware` and multi-transport routing in `server.py`. Ensure you are running the latest `main` branch. |
-| `cm_find` returns `CodeMender execution service unavailable` or `404 Job not found` | The `codemender-runner` Cloud Run Job has not been created in the target project/region. | Verify `CM_RUNNER_JOB_NAME` in `.env` and deploy the runner job (`gcloud run jobs list --region=us-central1`). |
+| `ERROR: (gcloud.run.deploy) Could not build the function due to disabled service account ...-compute@developer.gserviceaccount.com` | The Default Compute Engine Service Account used by Cloud Build is disabled in the project. | Enable it with `gcloud iam service-accounts enable <PROJECT_NUMBER>-compute@developer.gserviceaccount.com`, or pass `-b` / `BUILD_SERVICE_ACCOUNT` to `deploy.sh`. |
+| `ModuleNotFoundError: No module named 'mcp.server.fastmcp'` | `mcp` SDK 2.x was installed instead of 1.x. | Ensure `requirements.txt` pins `mcp>=1.27.0,<2.0.0`. |
+| `HTTP 401 {"error": "unauthorized"}` on `/mcp` or `/sse` | `CM_MCP_AUTH_TOKEN` is configured (`--allow-unauthenticated` mode) and the request omits or sends the wrong `Authorization: Bearer <token>` header. | Fetch the token with `gcloud secrets versions access latest --secret=codemender-mcp-auth-token` and pass it as `Authorization: Bearer ...`. |
+| `PermissionError` or `403 Forbidden` creating BigQuery dataset at startup | The runtime SA holds dataset-scoped `roles/bigquery.dataEditor` (without project-wide `bigquery.datasets.create`) and the dataset does not exist yet. | Create `${BQ_DATASET}` first via `deploy.sh` or `bq --headless mk -d "${PROJECT_ID}:${BQ_DATASET}" </dev/null`; `BigQueryStore.ensure_schema()` then creates/migrates `jobs` and `${BQ_TABLE}`. |
+| `Client error '405 Method Not Allowed'` or `Session terminated` in Gemini Enterprise | Client sends `OPTIONS`, `DELETE`, or `POST` to `/sse` or `/mcp`. | Handled by `MCPCompatibilityMiddleware` and multi-transport routing in `server.py`. Ensure the deployed image is built from the latest `main` branch. |
+| `cm_find` returns `CodeMender execution service unavailable` or `404 Job not found` | The `codemender-runner` Cloud Run Job has not been created in the target project/region. | Verify `CM_RUNNER_JOB_NAME` in `.env` and deploy the runner job (`./deploy.sh` without `--skip-runner-job`). |

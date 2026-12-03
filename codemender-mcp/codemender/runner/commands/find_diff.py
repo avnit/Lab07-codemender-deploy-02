@@ -39,6 +39,45 @@ from codemender.vcs import git
 
 logger = logging.getLogger(__name__)
 
+
+def _resolve_git_dir(repo_dir: Path) -> Path | None:
+  """Resolves `.git` directory for `repo_dir` (including worktree `gitdir:` files)."""
+  for candidate in (repo_dir, *repo_dir.parents):
+    dot_git = candidate / ".git"
+    if dot_git.is_dir():
+      return dot_git
+    if dot_git.is_file():
+      try:
+        line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+      except (OSError, IndexError):
+        return None
+      if line.lower().startswith("gitdir:"):
+        raw = line.split(":", 1)[1].strip()
+        git_dir = Path(raw)
+        return git_dir if git_dir.is_absolute() else (candidate / git_dir).resolve()
+      return None
+  return None
+
+
+def _is_shallow_repo(repo_dir: Path) -> bool:
+  """Returns True when `repo_dir` is a shallow git clone."""
+  git_dir = _resolve_git_dir(repo_dir)
+  if git_dir is None:
+    return False
+  if (git_dir / "shallow").is_file():
+    return True
+  commondir_file = git_dir / "commondir"
+  if commondir_file.is_file():
+    try:
+      raw = commondir_file.read_text(encoding="utf-8").strip()
+      common_dir = (
+          Path(raw) if Path(raw).is_absolute() else (git_dir / raw).resolve()
+      )
+      return (common_dir / "shallow").is_file()
+    except OSError:
+      return False
+  return False
+
 # Outer timeout circuit breakers:
 # `cm find --diff` enforces a per-file session timeout (`--diff-job-timeout`,
 # default 10m, scaling up to 20m for files >32 KB); 1800s (30m) matches
@@ -71,6 +110,9 @@ class FindDiffConfig:
     full_scan: When True, scan the whole repository (`cm find <repo>` without
       `--diff`) instead of only the changes against `base`. Used by
       `cm-runner find-full` and the MCP server's `cm_find` tool.
+    include_hidden: When True, pass `--include-hidden` to `cm find`.
+    include_extensions: Optional file extensions passed via
+      `--include-extensions=...` to `cm find`.
   """
 
   repo: Path
@@ -78,12 +120,23 @@ class FindDiffConfig:
   out: Path | None = None
   diff_workers: int | None = DEFAULT_DIFF_WORKERS
   full_scan: bool = False
+  include_hidden: bool = False
+  include_extensions: tuple[str, ...] = ()
 
   def __post_init__(self) -> None:
     if isinstance(self.base, str):
       self.base = self.base.strip()
     if self.diff_workers is None:
       self.diff_workers = DEFAULT_DIFF_WORKERS
+    if isinstance(self.include_extensions, str):
+      self.include_extensions = tuple(
+          part.strip() for part in self.include_extensions.split(",")
+      )
+    else:
+      self.include_extensions = tuple(
+          ext.strip() if isinstance(ext, str) else ext
+          for ext in self.include_extensions
+      )
 
   def validate(self) -> int:
     """Validates command-line options and Git pre-flight checks before running `cm`.
@@ -116,6 +169,15 @@ class FindDiffConfig:
       )
       return exit_codes.USAGE
 
+    for ext in self.include_extensions:
+      if not isinstance(ext, str) or not ext or ext.startswith("-"):
+        logger.error(
+            "Invalid --include-extensions value %r: extensions must be"
+            " non-empty and must not start with '-'.",
+            ext,
+        )
+        return exit_codes.USAGE
+
     # Pre-flight checks: verify target directory is a Git working tree and base
     # reference resolves to an existing commit before spawning `cm`.
     if not git.is_git_repository(self.repo.as_posix()):
@@ -125,11 +187,21 @@ class FindDiffConfig:
     if not self.full_scan and not git.ref_exists(
         self.repo.as_posix(), self.base
     ):
-      logger.error(
-          "--base reference %r does not exist or is invalid in %s.",
-          self.base,
-          self.repo,
-      )
+      if _is_shallow_repo(self.repo):
+        logger.error(
+            "--base reference %r cannot be resolved because %s is a shallow"
+            " clone; clone with deeper history (e.g. --depth >= 2 or unshallow)"
+            " so %r exists.",
+            self.base,
+            self.repo,
+            self.base,
+        )
+      else:
+        logger.error(
+            "--base reference %r does not exist or is invalid in %s.",
+            self.base,
+            self.repo,
+        )
       return exit_codes.FAILED
 
     return exit_codes.OK
@@ -141,6 +213,11 @@ def config_from_args(args: argparse.Namespace) -> FindDiffConfig:
   base_arg = getattr(args, "base", "HEAD")
   out_arg = getattr(args, "out", None)
   diff_workers_arg = getattr(args, "diff_workers", None)
+  include_hidden_arg = bool(getattr(args, "include_hidden", False))
+  raw_exts = getattr(args, "include_extensions", None)
+  include_extensions_arg: tuple[str, ...] | str = (
+      () if raw_exts is None else raw_exts
+  )
   return FindDiffConfig(
       repo=Path(repo_arg).expanduser().resolve(),
       base=base_arg,
@@ -150,6 +227,8 @@ def config_from_args(args: argparse.Namespace) -> FindDiffConfig:
           else None
       ),
       diff_workers=diff_workers_arg,
+      include_hidden=include_hidden_arg,
+      include_extensions=include_extensions_arg,
   )
 
 
@@ -180,6 +259,12 @@ def run(
   find_args = ["find", cfg.repo.as_posix(), "-y", "--bypass-warning"]
   if not cfg.full_scan:
     find_args += [f"--diff={cfg.base}", f"--diff-workers={cfg.diff_workers}"]
+  if cfg.include_hidden:
+    find_args.append("--include-hidden")
+  if cfg.include_extensions:
+    find_args.append(
+        f"--include-extensions={','.join(cfg.include_extensions)}"
+    )
   find_args += ["--fail-on", "NONE"]
   find_result = adapter.run(
       find_args,
@@ -191,7 +276,13 @@ def run(
   logger.info("cm find --diff stdout:\n%s", find_result.stdout.rstrip())
   logger.info("cm find --diff stderr:\n%s", find_result.stderr.rstrip())
 
-  if not find_result.ok:
+  if find_result.is_budget_exceeded:
+    logger.warning(
+        "'cm find' exited with budget limit (exit %s); extracting partial SARIF"
+        " report.",
+        find_result.exit_code,
+    )
+  elif not find_result.ok:
     logger.error(
         "'cm find --diff=%s' failed (exit %s, error %s). stderr:\n%s",
         cfg.base,

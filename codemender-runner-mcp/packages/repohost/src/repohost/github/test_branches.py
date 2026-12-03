@@ -124,6 +124,35 @@ class TestVcsGithub(unittest.TestCase):
         "org", "repo", "feature-branch", "fake_token"
     )
 
+  @patch("repohost.github.branches.run_command")
+  @patch("repohost.github.branches._get_branch_via_api", side_effect=RuntimeError("api down"))
+  def test_check_remote_branch_exists_ls_remote_omits_auth_when_token_blank(
+      self, _mock_api, mock_run
+  ):
+    """Fallback git ls-remote clears credential helpers and omits empty auth headers."""
+    mock_run.return_value = MagicMock(stdout="abc\trefs/heads/main\n")
+    self.assertTrue(
+        check_remote_branch_exists("https://github.com/org/repo.git", "  \n", "main")
+    )
+    cmd = mock_run.call_args.args[0]
+    self.assertIn("credential.helper=", cmd)
+    self.assertIn("credential.interactive=never", cmd)
+    self.assertFalse(any("extraheader" in part.lower() for part in cmd))
+
+  @patch("repohost.github.branches.run_command")
+  @patch("repohost.github.branches._get_branch_via_api", side_effect=RuntimeError("api down"))
+  def test_check_remote_branch_exists_ls_remote_sends_stripped_token(
+      self, _mock_api, mock_run
+  ):
+    """Fallback git ls-remote injects stripped auth header when token is provided."""
+    mock_run.return_value = MagicMock(stdout="")
+    self.assertFalse(
+        check_remote_branch_exists("https://github.com/org/repo.git", " tok\n", "missing")
+    )
+    cmd = mock_run.call_args.args[0]
+    self.assertIn("credential.helper=", cmd)
+    self.assertTrue(any("extraheader" in part.lower() for part in cmd))
+
   @patch("requests.post")
   def test_create_pull_request_success(self, mock_post):
     """Verify successful Pull Request creation."""

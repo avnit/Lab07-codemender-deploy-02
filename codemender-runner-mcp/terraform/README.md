@@ -2,10 +2,11 @@
 
 ## Overview
 
-The root `terraform/` configuration provisions keyless Google Cloud Workload
+The root `terraform/` configuration provisions optional Google Cloud Workload
 Identity Federation (WIF), least-privilege IAM service accounts, optional Google
-Cloud Run Jobs and GCS transit storage, and optional GitHub Actions repository
-secrets, variables, and labels.
+Cloud Run Jobs and GCS transit storage, an optional Cloud Run MCP server with
+BigQuery findings storage, and optional GitHub Actions repository secrets,
+variables, and labels.
 
 - **Specifications:**
   [SPEC-WIF](../docs/openspec/specs/wif/spec.md) and
@@ -27,30 +28,42 @@ apply the root module:
   Cloud Run Jobs and a GCS transit bucket) or `"local"` (default in
   [`variables.tf`](variables.tf); provisions WIF only for containers running on
   the CI runner host).
+- **`enable_wif`:** Optional boolean (`null` by default). When `null`,
+  `module.wif[0]` is provisioned only when `github_owner` is non-empty,
+  `github_repositories` is non-empty, or `execution_mode = "local"`. Set
+  `enable_wif = false` (or omit `github_owner`/`github_repositories` in
+  `"cloud_run"` mode) for standalone Cloud Run / MCP deployments without GitHub
+  Actions OIDC.
 - **`github_scope_type`:** OIDC trust scope (`"org"`, `"user"`, or
   `"repositories"`).
-- **`github_owner`:** GitHub organization or username (or `""` when
-  `github_scope_type = "repositories"`).
+- **`github_owner`:** Optional GitHub organization or username (leave `""` for
+  standalone Cloud Run / MCP deployments without WIF, or when using
+  `github_scope_type = "repositories"` without org bootstrapping).
 - **`github_repositories`:** Repositories (`"repo"` or `"owner/repo"`) to
   authorize and/or bootstrap with GitHub Actions secrets, variables, and the
   `codemender-scan` label.
+- **`enable_mcp_server`:** Set `true` (with `execution_mode = "cloud_run"`) to
+  deploy `module.mcp[0]` (`codemender-mcp` Cloud Run service, BigQuery dataset
+  `mcp_bq_dataset_id`, and `BQ_TABLE` set to `mcp_bq_table`).
 
 ## Details
 
 ### Module Architecture
 
 The root configuration ([`main.tf`](main.tf), [`gcp.tf`](gcp.tf),
-[`gcp_override.tf`](gcp_override.tf), and [`provider.tf`](provider.tf)) composes
-two child modules:
+[`gcp_override.tf`](gcp_override.tf), [`mcp.tf`](mcp.tf), and
+[`provider.tf`](provider.tf)) composes up to three conditional child modules:
 
-1. **`module.wif` (`./modules/wif`) — Always Provisioned:**
-   Creates the Google Cloud Workload Identity Pool (`gcp_wif_pool_id`), the
+1. **`module.wif[0]` (`./modules/wif`) — Conditionally Provisioned (`local.enable_wif`):**
+   Controlled by `var.enable_wif != null ? var.enable_wif : (local.normalized_github_owner != "" || length(var.github_repositories) > 0 || var.execution_mode == "local")`
+   in [`provider.tf`](provider.tf). When enabled (`count = local.enable_wif ? 1 : 0`),
+   creates the Google Cloud Workload Identity Pool (`gcp_wif_pool_id`), the
    GitHub Actions OIDC Provider (`gcp_wif_provider_id`), and the caller service
    account (`gcp_service_account_id`, default `codemender-wif-sa`). When
-   `github_repositories` is non-empty, `module.wif` also bootstraps target
+   `github_repositories` is non-empty, `module.wif[0]` also bootstraps target
    GitHub repositories with Actions secrets, variables, and the
    `codemender-scan` issue label ([`modules/wif/github.tf`](modules/wif/github.tf)).
-2. **`module.gcp` (`./modules/gcp`) — Provisioned When `execution_mode == "cloud_run"`:**
+2. **`module.gcp[0]` (`./modules/gcp`) — Provisioned When `execution_mode == "cloud_run"`:**
    Enables required Google Cloud APIs, creates the GCS reports/transit bucket
    with lifecycle TTL deletion (`reports_bucket_ttl_days`), provisions the
    Artifact Registry repository (`<resource_prefix>-runner`), builds and pushes
@@ -61,9 +74,26 @@ two child modules:
    - **Automatic Cross-Module Wiring ([`gcp_override.tf`](gcp_override.tf)):**
      When `execution_mode = "cloud_run"`, the root module automatically passes
      `module.gcp[0].reports_bucket_name`, `module.gcp[0].runner_job_name`, and
-     `[module.gcp[0].runner_service_account_email]` into `module.wif` unless
-     explicitly overridden via `gcs_transit_bucket_name`, `cloud_run_job_name`,
-     or `cloud_run_runtime_sa_emails`.
+     `[module.gcp[0].runner_service_account_email]` into `module.wif[0]` (when
+     enabled) unless explicitly overridden via `gcs_transit_bucket_name`,
+     `cloud_run_job_name`, or `cloud_run_runtime_sa_emails`.
+3. **`module.mcp[0]` (`./modules/mcp`) — Provisioned When `execution_mode == "cloud_run" && enable_mcp_server`:**
+   Defined in [`mcp.tf`](mcp.tf) ([`modules/mcp/main.tf`](modules/mcp/main.tf),
+   [`modules/mcp/variables.tf`](modules/mcp/variables.tf)). Deploys the
+   `<resource_prefix>-mcp` Cloud Run service (`min_instance_count = 1`,
+   `cpu_idle = false`), provisions the BigQuery dataset (`mcp_bq_dataset_id`,
+   default `codemender`), and injects `BQ_TABLE = var.mcp_bq_table` (default
+   `findings`) into the container environment.
+   - **Dataset-Scoped BigQuery IAM:** Grants `roles/bigquery.dataEditor` on the
+     `google_bigquery_dataset.codemender` dataset resource (not project-wide
+     `roles/bigquery.admin`), alongside project-level `roles/bigquery.jobUser`,
+     `roles/run.viewer`, `roles/logging.logWriter`, bucket
+     `roles/storage.objectUser`, and job-scoped
+     `roles/run.jobsExecutorWithOverrides`. Because `roles/bigquery.dataEditor`
+     does not include project-level `bigquery.datasets.create`, Terraform
+     creates the dataset and `BigQueryStore.ensure_schema()` probes
+     `get_dataset()` before `create_dataset()` so table creation/migration
+     (`jobs` and `${BQ_TABLE}`) succeeds without elevated project IAM.
 
 ### Execution Modes
 
@@ -72,7 +102,7 @@ are provisioned:
 
 | Feature / Resource | `execution_mode = "cloud_run"` (Recommended in `terraform.tfvars.example`) | `execution_mode = "local"` (Default in `variables.tf`) |
 | :--- | :--- | :--- |
-| **Child Modules Provisioned** | `module.wif` + `module.gcp` | `module.wif` only |
+| **Child Modules Provisioned** | `module.gcp[0]` + optional `module.wif[0]` (when `local.enable_wif` is true) + optional `module.mcp[0]` (when `enable_mcp_server = true`) | `module.wif[0]` only (unless `enable_wif = false`) |
 | **Service Account Model** | **Dual-SA Least-Privilege Split ([Security and Trust Zones Decision 3](../docs/openspec/specs/tech/systems/security-and-trust-zones/design.md#decision-3-mode-switched-least-privilege-gcp-wif-local-single-sa-vs-cloud_run-coordinatorworker-dual-sa-split)):**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC; granted `roles/run.developer`, `roles/storage.objectUser` on the transit bucket, and `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`) on the Cloud Run runtime SA (`codemender-runner-sa`).<br>2. **Cloud Run Runtime SA (`codemender-runner-sa`):** Attached to the `codemender-runner` Cloud Run Job container; granted `roles/aiplatform.user`, `roles/logging.logWriter`, and object access on the transit bucket. Holds zero repository host tokens. | **Single-SA Direct Model:**<br>1. **WIF Caller SA (`codemender-wif-sa`):** Impersonated by CI OIDC on the runner VM; granted `roles/aiplatform.user` directly to call Vertex AI from the local `cm-runner` container. |
 | **Artifact & Source Staging** | GCS transit bucket (`gs://<prefix>-reports-<suffix>`) with automatic object deletion after `reports_bucket_ttl_days` (default `7` days). | Local filesystem cache (`file://`) on the CI runner host. |
 | **Container Build & Registry** | Artifact Registry (`<prefix>-runner`) + automatic Cloud Build submission ([`../cloudbuild.yaml`](../cloudbuild.yaml)) during apply when `auto_build_image = true`. | Uses `ghcr.io/<owner>/<repo>:latest` or a locally built `codemender-runner:local` image. |
@@ -146,28 +176,47 @@ two authentication methods for the `integrations/github` provider:
 | `vpc_connector_min_instances` | `number` | `2` | No | Minimum number of instances for the Serverless VPC Access Connector. |
 | `vpc_connector_max_instances` | `number` | `3` | No | Maximum number of instances for the Serverless VPC Access Connector. |
 | `vpc_connector_machine_type` | `string` | `"e2-micro"` | No | Machine type for the Serverless VPC Access Connector. |
-| `auto_build_image` | `bool` | `true` | No | Whether Terraform should automatically build and push the Cloud Run Job container image via Cloud Build (`cloudbuild.yaml`) before creating or updating the Cloud Run Job. |
-| `github_owner` | `string` | `""` | Conditional | GitHub organization name (e.g. `"my-org"`) or username (e.g. `"octocat"`). Required if `github_scope_type` is `"org"` or `"user"`. |
+| `auto_build_image` | `bool` | `true` | No | Whether Terraform should automatically build and push the Cloud Run Job (and MCP) container image via Cloud Build before creating or updating Cloud Run resources. |
+| `enable_wif` | `bool` | `null` | No | Explicitly enable or disable `module.wif[0]`. When `null`, enabled only if `github_owner` or `github_repositories` is non-empty, or `execution_mode = "local"`. |
+| `github_owner` | `string` | `""` | No | Optional GitHub organization or username for WIF. Omit (`""`) for standalone Cloud Run / MCP deployments without WIF. |
 | `github_scope_type` | `string` | `"org"` | No | Scoping type for WIF authentication: `"org"` (all repos in org), `"user"` (all repos under user), or `"repositories"` (specific repo allowlist). |
 | `github_repositories` | `list(string)` | `[]` | Conditional | List of target GitHub repositories in `"repo"`, `"owner/repo"`, or `"https://github.com/owner/repo"` format. At least one required when `github_scope_type = "repositories"`. |
+| `github_app_id` | `string` | `""` | No | Numeric GitHub App ID for GitHub provider `app_auth` and `GH_APP_ID` repository secret bootstrap. |
+| `github_app_installation_id` | `string` | `""` | No | GitHub App Installation ID for GitHub provider `app_auth`. |
+| `github_app_pem_file` | `string` (sensitive) | `""` | No | Path to GitHub App private key PEM file or raw PEM content for GitHub provider `app_auth`. |
 | `github_mgmt_token` | `string` (sensitive) | `null` | No | Personal access token (classic or fine-grained) for GitHub provider authentication when overriding ambient CLI/environment auth. |
+| `enable_mcp_server` | `bool` | `false` | No | Deploy `module.mcp[0]` (Cloud Run MCP server + BigQuery dataset). Requires `execution_mode = "cloud_run"`. |
+| `mcp_image_tag` | `string` | `"latest"` | No | Tag of the `codemender-mcp` image (built from [`../docker/mcp.Dockerfile`](../docker/mcp.Dockerfile)). |
+| `mcp_bq_dataset_id` | `string` | `"codemender"` | No | BigQuery dataset for MCP `jobs` and findings tables. |
+| `mcp_bq_table` | `string` | `"findings"` | No | BigQuery findings table name inside `mcp_bq_dataset_id`; injected as `BQ_TABLE` into the MCP container. |
+| `mcp_bq_location` | `string` | `"US"` | No | BigQuery dataset location. |
+| `mcp_github_token_secret_id` | `string` | `null` | No | Secret Manager secret ID holding a GitHub token (`repo` scope) mounted as `GITHUB_TOKEN` on the MCP service. |
+| `mcp_auth_token_secret_id` | `string` | `null` | No | Optional Secret Manager secret ID holding a bearer token mounted as `CM_MCP_AUTH_TOKEN`. |
+| `mcp_allow_unauthenticated` | `bool` | `false` | No | Allow unauthenticated Cloud Run ingress on the MCP service (use only with `mcp_auth_token_secret_id` set). |
+| `mcp_invoker_members` | `list(string)` | `[]` | No | IAM members granted `roles/run.invoker` on the MCP service. |
+| `mcp_default_patch_mode` | `string` | `"pr"` | No | Default `cm_fix` patch mode (`"pr"`, `"branch"`, or `"none"`), injected as `CM_MCP_DEFAULT_PATCH_MODE`. |
 
-#### Outputs (`terraform/outputs.tf` & `terraform/gcp.tf`)
+#### Outputs (`terraform/outputs.tf`, `terraform/gcp.tf`, `terraform/mcp.tf`)
+
+All WIF outputs in [`outputs.tf`](outputs.tf) are guarded with `length(module.wif) > 0 ? module.wif[0].<output> : null` and evaluate to `null` when WIF is disabled.
 
 | Output Name | Defined In | Description |
 | :--- | :--- | :--- |
-| `gcp_workload_identity_provider` | [`outputs.tf`](outputs.tf) | Full resource name of the Workload Identity Provider for GitHub Actions secret `CODEMENDER_WORKLOAD_IDENTITY_PROVIDER`. |
-| `gcp_service_account` | [`outputs.tf`](outputs.tf) | Service Account email for GitHub Actions secret `CODEMENDER_SERVICE_ACCOUNT`. |
+| `gcp_workload_identity_provider` | [`outputs.tf`](outputs.tf) | Full resource name of the Workload Identity Provider for GitHub Actions secret `CODEMENDER_WORKLOAD_IDENTITY_PROVIDER` (`null` when WIF is disabled). |
+| `gcp_service_account` | [`outputs.tf`](outputs.tf) | Service Account email for GitHub Actions secret `CODEMENDER_SERVICE_ACCOUNT` (`null` when WIF is disabled). |
 | `execution_mode` | [`outputs.tf`](outputs.tf) | Configured CodeMender execution mode (`"local"` or `"cloud_run"`). |
+| `next_step_private_key_injection` | [`outputs.tf`](outputs.tf) | One-line command to inject the GitHub App private key using `gh` without storing it in Terraform state (`null` when WIF is disabled). |
 | `cloud_run_reports_bucket_name` | [`gcp.tf`](gcp.tf) | GCS bucket name for scan reports and transit archives when `execution_mode` is `"cloud_run"` (`null` in `"local"` mode). |
 | `cloud_run_job_name` | [`gcp.tf`](gcp.tf) | Cloud Run Job name (`<resource_prefix>-runner`) when `execution_mode` is `"cloud_run"` (`null` in `"local"` mode). |
 | `cloud_run_artifact_registry_repository` | [`gcp.tf`](gcp.tf) | Artifact Registry Docker repository path when `execution_mode` is `"cloud_run"` (`null` in `"local"` mode). |
 | `cloud_run_image_uri` | [`gcp.tf`](gcp.tf) | Deterministic Artifact Registry image URI for the Cloud Run Job when `execution_mode` is `"cloud_run"` (`null` in `"local"` mode). |
 | `next_step_cloud_build_command` | [`gcp.tf`](gcp.tf) | Standalone `gcloud builds submit` command to manually rebuild and push the Cloud Run Job container image when `execution_mode` is `"cloud_run"` (`null` in `"local"` mode). |
+| `mcp_endpoint` | [`mcp.tf`](mcp.tf) | Streamable-HTTP MCP endpoint (`null` when `enable_mcp_server = false` or `execution_mode != "cloud_run"`). |
+| `mcp_bq_dataset` | [`mcp.tf`](mcp.tf) | BigQuery dataset ID hosting the `jobs` and `mcp_bq_table` (`BQ_TABLE`) tables (`null` when `enable_mcp_server = false`). |
 
 #### Bootstrapped GitHub Repository Resources (`terraform/modules/wif/github.tf`)
 
-When `github_repositories` is non-empty, `module.wif` automatically provisions
+When WIF is enabled (`local.enable_wif == true`) and `github_repositories` is non-empty, `module.wif[0]` automatically provisions
 the following resources on each target repository:
 
 | Resource Name | Type | Provisioned When | Value / Purpose |

@@ -764,6 +764,79 @@ class TestCloudRunEntrypoint(unittest.TestCase):
     self.assertEqual(receipt["exit_code"], 2)
     self.assertIn("Unsafe path traversal", receipt["error"])
 
+  def test_find_exit_50_with_valid_partial_sarif_records_partial_receipt(self):
+    archive_path = self._create_mock_repo()
+    bin_dir = os.path.join(self.temp_dir, "partial_bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    partial_sarif = {
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "CodeMender", "version": "0.12.0"}},
+            "results": [{"ruleId": "CWE-78", "level": "error", "message": {"text": "Partial"}}],
+        }],
+    }
+    runner_script = os.path.join(bin_dir, "cm-runner")
+    with open(runner_script, "w", encoding="utf-8") as f:
+      f.write(
+          "#!/usr/bin/env python3\n"
+          "import json, os, sys\n"
+          "out_dir = sys.argv[sys.argv.index('--out') + 1]\n"
+          "os.makedirs(out_dir, exist_ok=True)\n"
+          f"with open(os.path.join(out_dir, 'report.sarif'), 'w') as fh: json.dump({partial_sarif!r}, fh)\n"
+          "sys.exit(50)\n"
+      )
+    os.chmod(runner_script, 0o755)
+
+    for cmd in ("find-diff", "find-full"):
+      with self.subTest(command=cmd):
+        out_dest = os.path.join(self.gcs_sim_dir, f"partial_{cmd}")
+        env = {
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "PAYLOAD_URI": f"file://{archive_path}",
+            "OUTPUT_URI": f"file://{out_dest}",
+        }
+        result = self._run_entrypoint(cmd, env=env)
+        self.assertEqual(result.returncode, 50, result.stderr)
+        receipt = json.loads(
+            open(os.path.join(out_dest, "receipt.json"), encoding="utf-8").read()
+        )
+        self.assertEqual(receipt["status"], "FAILURE")
+        self.assertEqual(receipt["exit_code"], 50)
+        self.assertTrue(receipt["partial"])
+        self.assertEqual(
+            receipt["error"],
+            "cm-runner reached budget limit (exit 50); partial SARIF captured",
+        )
+        self.assertIn("sarif", receipt["artifacts"])
+        self.assertTrue(os.path.exists(os.path.join(out_dest, "findings.json")))
+        self.assertTrue(os.path.exists(os.path.join(out_dest, "report.sarif")))
+
+  def test_find_exit_50_without_sarif_is_plain_failure(self):
+    archive_path = self._create_mock_repo()
+    bin_dir = os.path.join(self.temp_dir, "empty50_bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    runner_script = os.path.join(bin_dir, "cm-runner")
+    with open(runner_script, "w", encoding="utf-8") as f:
+      f.write("#!/usr/bin/env python3\nimport sys\nsys.exit(50)\n")
+    os.chmod(runner_script, 0o755)
+
+    out_dest = os.path.join(self.gcs_sim_dir, "empty50")
+    result = self._run_entrypoint(
+        "find-full",
+        env={
+            "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            "PAYLOAD_URI": f"file://{archive_path}",
+            "OUTPUT_URI": f"file://{out_dest}",
+        },
+    )
+    self.assertEqual(result.returncode, 50)
+    receipt = json.loads(
+        open(os.path.join(out_dest, "receipt.json"), encoding="utf-8").read()
+    )
+    self.assertEqual(receipt["status"], "FAILURE")
+    self.assertEqual(receipt["exit_code"], 50)
+    self.assertNotIn("partial", receipt)
+
 
 if __name__ == "__main__":
   unittest.main()
