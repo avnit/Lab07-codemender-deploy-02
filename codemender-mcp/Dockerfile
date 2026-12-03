@@ -3,20 +3,27 @@
 ARG BASE_IMAGE=python:3.12-slim
 FROM ${BASE_IMAGE} AS base
 
-# Prevent Python from writing .pyc files and enable unbuffered logging
+# Prevent Python from writing .pyc files, enable unbuffered logging, and disable interactive git prompts
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    GIT_TERMINAL_PROMPT=0 \
+    GCM_INTERACTIVE=never \
     PORT=8080
 
 # Set working directory
 WORKDIR /app
 
 # Install system dependencies (git for cloning repos and staging snapshots, ca-certificates, curl)
+# Explicitly clear any system credential helper so public HTTPS clones never prompt for credentials.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     git \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system credential.helper "" \
+    && git config --system credential.interactive never \
+    && git config --system core.askPass "" \
+    && git config --system http.emptyAuth false
 
 # Install Python dependencies
 COPY requirements.txt .

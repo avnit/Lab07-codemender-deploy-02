@@ -300,6 +300,8 @@ class TestHttpEndpoints(unittest.TestCase):
         self.assertEqual(data["status"], "healthy")
         self.assertEqual(data["service"], "codemender-mcp-server")
         self.assertIn("runner_configured", data)
+        self.assertIn("github_token_configured", data)
+        self.assertIsInstance(data["github_token_configured"], bool)
 
     def test_root_endpoint(self):
         response = self.client.get("/")

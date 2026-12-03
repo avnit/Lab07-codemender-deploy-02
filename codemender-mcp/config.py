@@ -63,8 +63,8 @@ class Settings(BaseSettings):
 
     # GitHub integration
     github_token: Optional[str] = Field(
-        default=os.getenv("GITHUB_TOKEN"),
-        description="GitHub token used to clone repos, push fix branches, and open pull requests."
+        default_factory=lambda: (os.getenv("GITHUB_TOKEN") or "").strip() or None,
+        description="Optional GitHub token used for private repos, fix branches, and pull requests (not required for public repo scans)."
     )
     github_api_url: str = Field(
         default=os.getenv("GITHUB_API_URL", "https://api.github.com"),

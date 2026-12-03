@@ -463,6 +463,8 @@ async def health_check(request: Request) -> Response:
             "dataset": bq_service.dataset,
             "table": bq_service.table,
             "runner_configured": bool(settings.gcp_project_id),
+            # Boolean only; never exposes the token value.
+            "github_token_configured": bool((settings.github_token or "").strip()),
         }
     )
 

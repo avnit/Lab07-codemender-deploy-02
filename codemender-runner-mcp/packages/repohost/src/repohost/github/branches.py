@@ -123,15 +123,24 @@ def check_remote_branch_exists(
     )
 
   # 2. Fallback to git ls-remote CLI command if API is inaccessible or rate-limited
+  clean_token = (token or "").strip()
   cmd = [
       "git",
       "-c",
-      get_git_auth_header(token),
+      "credential.helper=",
+      "-c",
+      "credential.interactive=never",
+      "-c",
+      "core.askPass=",
+  ]
+  if clean_token:
+    cmd.extend(["-c", get_git_auth_header(clean_token)])
+  cmd.extend([
       "ls-remote",
       "--heads",
       sanitized_url,
       f"refs/heads/{branch_name}",
-  ]
+  ])
   res = run_command(cmd, cwd=cwd, check=True)
   return bool(res.stdout and branch_name in res.stdout)
 
