@@ -37,6 +37,7 @@ logger = logging.getLogger("codemender-orchestrator")
 
 # How long `cm --version` may take before we give up on it.
 _VERSION_TIMEOUT_SEC = 30
+EXIT_BUDGET_EXCEEDED = 50
 
 # cm prints one of these lines per model call it makes, e.g.
 # "Tokens: 41.5k in / 1.2k out / 42.7k total".
@@ -79,6 +80,11 @@ class CmResult:
   def ok(self) -> bool:
     """True when `cm` ran to completion and exited 0."""
     return self.error is None and self.exit_code == 0
+
+  @property
+  def is_budget_exceeded(self) -> bool:
+    """True when `cm` exited 50 (`ExitBudgetExceeded`), possibly with partial results."""
+    return self.error is None and self.exit_code == EXIT_BUDGET_EXCEEDED
 
 
 # How long `cm report` and `cm report import` may take. Both only read or

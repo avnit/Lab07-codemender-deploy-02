@@ -74,6 +74,17 @@ class OrchestratorConfig:
     )
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+  """Recursively merges `override` into a shallow copy of `base`."""
+  merged = dict(base)
+  for k, v in override.items():
+    if isinstance(v, dict) and isinstance(merged.get(k), dict):
+      merged[k] = _deep_merge(merged[k], v)
+    else:
+      merged[k] = v
+  return merged
+
+
 def inject_codemender_config(
     repo_dir: str,
     config: Optional[OrchestratorConfig] = None,
@@ -93,32 +104,30 @@ def inject_codemender_config(
       config_data = {}
   else:
     config_data = {}
+  if not isinstance(config_data, dict):
+    config_data = {}
 
   # Initialize top-level sections if missing to prevent KeyError during deep merge
-  if "build" not in config_data or config_data["build"] is None:
+  if not isinstance(config_data.get("build"), dict):
     config_data["build"] = {}
-  if "vcs" not in config_data or config_data["vcs"] is None:
+  if not isinstance(config_data.get("vcs"), dict):
     config_data["vcs"] = {}
-  if (
-      "commands" not in config_data["vcs"]
-      or config_data["vcs"]["commands"] is None
-  ):
+  if not isinstance(config_data["vcs"].get("commands"), dict):
     config_data["vcs"]["commands"] = {}
 
   # 2. Defaults (VCS is always git inside the orchestrator clone)
   config_data["vcs"]["type"] = "git"
-  if "commands" not in config_data["vcs"] or config_data["vcs"]["commands"] is None:
-    config_data["vcs"]["commands"] = {}
   if "reset" not in config_data["vcs"]["commands"]:
     config_data["vcs"]["commands"]["reset"] = "git checkout HEAD -- . && git clean -fd"
 
   # Set default project path to the repository directory to restrict agent scope
-  if not config_data.get("project_paths"):
+  if not config_data.get("project_paths") or not isinstance(config_data.get("project_paths"), list):
     config_data["project_paths"] = [os.path.abspath(repo_dir)]
   else:
     config_data["project_paths"] = [
         p if os.path.isabs(p) else os.path.abspath(os.path.join(repo_dir, p))
         for p in config_data["project_paths"]
+        if isinstance(p, str)
     ]
 
   # 3. Read Repository-Level config (Config-as-Code - takes precedence over defaults)
@@ -141,31 +150,38 @@ def inject_codemender_config(
 
   # Merge repository-level dictionary sections into global configuration
   if project_config and isinstance(project_config, dict):
-    # Deep merge the 'build' section
-    if "build" in project_config and isinstance(project_config["build"], dict):
-      config_data["build"].update(project_config["build"])
+    for key in ("build", "vcs", "scan", "output", "tools", "sandbox", "security"):
+      if key not in project_config:
+        continue
+      val = project_config[key]
+      if not isinstance(val, dict):
+        logger.warning(
+            "Ignoring non-dict project config section %r (%s).",
+            key,
+            type(val).__name__,
+        )
+        continue
+      existing = config_data.get(key)
+      config_data[key] = _deep_merge(
+          existing if isinstance(existing, dict) else {}, val
+      )
 
-    # Deep merge the 'vcs' section preserving specific commands
-    if "vcs" in project_config and isinstance(project_config["vcs"], dict):
-      if "commands" in project_config["vcs"] and isinstance(
-          project_config["vcs"]["commands"], dict
-      ):
-        config_data["vcs"]["commands"].update(project_config["vcs"]["commands"])
-      for k, v in project_config["vcs"].items():
-        if k != "commands":
-          config_data["vcs"][k] = v
-
-    # Copy standard configured sections directly
-    for key in ["scan", "project_paths", "output", "tools", "sandbox", "security"]:
-      if key in project_config:
-        config_data[key] = project_config[key]
+    if not isinstance(config_data["vcs"].get("commands"), dict):
+      config_data["vcs"]["commands"] = {}
 
     # Re-normalize project_paths if overwritten by project_config to ensure absolute paths
-    if "project_paths" in project_config and isinstance(project_config["project_paths"], list):
-      config_data["project_paths"] = [
-          p if os.path.isabs(p) else os.path.abspath(os.path.join(repo_dir, p))
-          for p in project_config["project_paths"]
-      ]
+    if "project_paths" in project_config:
+      if isinstance(project_config["project_paths"], list):
+        config_data["project_paths"] = [
+            p if os.path.isabs(p) else os.path.abspath(os.path.join(repo_dir, p))
+            for p in project_config["project_paths"]
+            if isinstance(p, str)
+        ]
+      else:
+        logger.warning(
+            "Ignoring non-list project_paths in repo config (%s).",
+            type(project_config["project_paths"]).__name__,
+        )
 
   # 4. Read Environment Variable configurations (Env Overrides take top precedence)
   if cfg.build_command and cfg.build_command.strip().strip("'\""):
@@ -179,11 +195,11 @@ def inject_codemender_config(
     config_data["model"] = cfg.model.strip()
 
   # 5. Sandbox Configuration (Enabled by default with absolute target mounts)
-  if "sandbox" not in config_data or config_data["sandbox"] is None:
+  if not isinstance(config_data.get("sandbox"), dict):
     config_data["sandbox"] = {}
-  if "mounts" not in config_data["sandbox"] or config_data["sandbox"]["mounts"] is None:
+  if not isinstance(config_data["sandbox"].get("mounts"), dict):
     config_data["sandbox"]["mounts"] = {}
-  if "network" not in config_data["sandbox"] or config_data["sandbox"]["network"] is None:
+  if not isinstance(config_data["sandbox"].get("network"), dict):
     config_data["sandbox"]["network"] = {}
 
   # Set sandbox enablement and network profile from central OrchestratorConfig
@@ -211,7 +227,7 @@ def inject_codemender_config(
       )
 
   # 7. Force disable confirmations for headless execution safety (AFTER repository config merge)
-  if "tools" not in config_data or config_data["tools"] is None:
+  if not isinstance(config_data.get("tools"), dict):
     config_data["tools"] = {}
   config_data["tools"]["confirm_commands"] = False
   config_data["tools"]["confirm_writes"] = False

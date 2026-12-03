@@ -38,7 +38,7 @@ run "cloud_run_mode_composition" {
   }
 
   override_resource {
-    target          = module.wif.google_service_account.runner_sa
+    target          = module.wif[0].google_service_account.runner_sa
     override_during = plan
     values = {
       name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
@@ -49,6 +49,11 @@ run "cloud_run_mode_composition" {
   assert {
     condition     = length(module.gcp) == 1
     error_message = "Expected module.gcp to have count 1 in cloud_run execution mode."
+  }
+
+  assert {
+    condition     = length(module.wif) == 1
+    error_message = "Expected module.wif to have count 1 when github_owner is provided."
   }
 
   assert {
@@ -94,6 +99,43 @@ run "cloud_run_mode_composition" {
   assert {
     condition     = output.next_step_cloud_build_command != null && strcontains(output.next_step_cloud_build_command, "gcloud builds submit --config=cloudbuild.yaml --project=test-codemender-project")
     error_message = "Expected next_step_cloud_build_command output to contain the gcloud builds submit command."
+  }
+}
+
+run "cloud_run_without_github_owner" {
+  command = plan
+
+  variables {
+    github_owner = ""
+  }
+
+  override_resource {
+    target          = module.gcp[0].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-runner-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  assert {
+    condition     = length(module.wif) == 0
+    error_message = "Expected module.wif to be skipped in cloud_run mode when github_owner is empty."
+  }
+
+  assert {
+    condition     = length(module.gcp) == 1
+    error_message = "Expected module.gcp to be provisioned in cloud_run mode without github_owner."
+  }
+
+  assert {
+    condition     = output.gcp_workload_identity_provider == null && output.gcp_service_account == null
+    error_message = "Expected WIF outputs to be null when WIF is skipped."
+  }
+
+  assert {
+    condition     = output.cloud_run_job_name != null
+    error_message = "Expected cloud_run_job_name output to be populated without github_owner."
   }
 }
 

@@ -103,44 +103,28 @@ execution_mode = "cloud_run" # or "local"
 
 
 # ==============================================================================
-# SECTION 3: GCP WIF OIDC Trust Perimeter & Target Repositories
+# SECTION 3: Optional GCP WIF OIDC Trust Perimeter & Target Repositories
 # ==============================================================================
-# Defines the GitHub identity perimeter allowed to authenticate through GCP WIF,
-# and specifies target repositories to configure.
+# Only needed when triggering CodeMender from GitHub Actions workflows via OIDC.
+# For standalone Cloud Run Job or MCP Server deployments, leave github_owner = ""
+# and github_repositories = [] (or set enable_wif = false) — no GitHub owner is needed.
 
-# Required: Scoping model for WIF authentication:
+# Optional: Explicitly enable or disable GitHub Actions WIF (module.wif).
+# When null (default), WIF is skipped automatically on Cloud Run if github_owner is empty.
+# enable_wif = false
+
+# Scoping model for WIF authentication (used only when WIF is enabled):
 # - "org": WIF trusts the entire organization (assertion.repository_owner == github_owner).
-#          github_repositories lists repos to bootstrap (or empty [] to skip GitHub API calls).
 # - "user": WIF trusts all repos owned by the user (assertion.repository_owner == github_owner).
-#           github_repositories lists repos to bootstrap (or empty [] to skip GitHub API calls).
-# - "repositories": WIF trust is strictly constrained to the repositories explicitly enumerated
-#                   in github_repositories. At least one repository is required.
-github_scope_type = "TODO"
+# - "repositories": WIF trust is strictly constrained to github_repositories.
+github_scope_type = "org"
 
+# Optional: GitHub organization or username for GitHub Actions WIF.
+# Leave empty ("") when deploying Cloud Run Jobs / MCP Server without GitHub Actions WIF.
+github_owner = ""
 
-# Required: Name of the owner.
-# Value is based on what the value of "github_scope_type" is:
-# - org": Must be the name of the organization. E.g. if org is
-#   github.com/acme-corp, the github_owner = "acme-corp"
-# - "user": Must be the name of the user. E.g. for user
-#   github.com/myusername, github_owner = "myusername"
-# - "repositories": Set to empty string.
-github_owner = "TODO"
-
-# Required: Target repositories to configure.:
-# - Accepts either short names ("repo") or full repository names ("owner/repo").
-# - Both formats are automatically normalized by the module.
-# - When github_scope_type = "repositories", at least one repository is required and defines
-#   both the GCP WIF trust perimeter and target repos to bootstrap.
-# - When github_scope_type = "org" or "user", WIF trusts the entire org/user, and this list
-#   determines which repositories have GitHub secrets/variables/labels bootstrapped
-#   (if left empty, will need to manually configure secrets in the
-#   github UI).
-github_repositories = [
-  # "my-repo",
-  # "my-github-org/another-repo",
-  "TODO"
-]
+# Optional: Target repositories to bootstrap with GitHub Actions secrets/variables/labels.
+github_repositories = []
 
 # ==============================================================================
 # SECTION 4: Optional GitHub Repository Bootstrap & Provider Auth
@@ -167,6 +151,8 @@ github_repositories = [
 # --- CodeMender MCP server (optional) ---
 # enable_mcp_server          = true
 # runner_timeout             = "10800s"   # full-repository scans need longer than the 1h default
+# mcp_bq_dataset_id          = "codemender"
+# mcp_bq_table               = "findings"
 # mcp_github_token_secret_id = "codemender-github-token"
 # mcp_auth_token_secret_id   = "codemender-mcp-auth-token"
 # mcp_allow_unauthenticated  = true       # only together with mcp_auth_token_secret_id

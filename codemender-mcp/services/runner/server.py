@@ -203,7 +203,12 @@ def build_service(settings: Settings) -> CodeMenderService:
   from services.runner.cloud import CloudRunJobDispatcher, GcsTransit
   from services.runner.store import BigQueryStore
 
-  store = BigQueryStore(settings.project, settings.bq_dataset, settings.bq_location)
+  store = BigQueryStore(
+      settings.project,
+      settings.bq_dataset,
+      settings.bq_location,
+      findings_table=settings.bq_table,
+  )
   store.ensure_schema()
   return CodeMenderService(
       settings,

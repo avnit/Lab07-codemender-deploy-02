@@ -1,0 +1,107 @@
+name: Root CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  codemender-mcp:
+    name: codemender-mcp Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: codemender-mcp
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Run codemender-mcp tests
+        env:
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+          PYTHONPATH: .
+        run: pytest tests services/runner codemender -v
+
+  codemender-runner-mcp:
+    name: codemender-runner-mcp Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: codemender-runner-mcp
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Install workspace packages
+        run: |
+          python -m pip install \
+            -e ./packages/artifactstore \
+            -e ./packages/codemender \
+            -e "./packages/launcher[cloudrun]" \
+            -e "./packages/repohost[github,gitlab]" \
+            -e ./packages/mcpserver \
+            pytest pytest-cov httpx
+
+      - name: Run workspace unit tests
+        run: make test
+
+      - name: Run distribution script unit tests
+        run: |
+          if [ -d "scripts/tests" ]; then
+            python3 -m unittest discover -s scripts/tests -v
+          fi
+
+  repo-checks:
+    name: Shell, Verifier & Docs Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.11'
+
+      - name: Syntax-check all shell scripts
+        run: find . -name '*.sh' -not -path './.git/*' -print0 | xargs -0 -n1 bash -n
+
+      - name: Syntax-check and test verify-deployment
+        run: |
+          python3 -m py_compile .agents/skills/verify-deployment/scripts/verify_environment.py
+          python3 -m unittest discover -s .agents/skills/verify-deployment/scripts -p 'test_*.py' -v
+
+      - name: Validate repository Markdown links and anchors
+        run: |
+          python3 -c 'import pathlib, sys; sys.path.insert(0, "codemender-runner-mcp/scripts/tests"); import test_docs_links; errs = test_docs_links.validate_markdown_files(pathlib.Path(".")); assert not errs, "\n".join(errs); print("Repository Markdown validation passed.")'

@@ -1,7 +1,10 @@
+import contextlib
+import hmac
 import json
 import logging
 import os
-from typing import Any, Dict, Optional
+import threading
+from typing import Any, Dict, List, Optional, Tuple
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -435,8 +438,15 @@ def cm_get_finding(finding_id: str, include_sarif: bool = False) -> Dict[str, An
     return _guard_runner(lambda: runner_manager.get_service().get_finding(finding_id, include_sarif))
 
 
+def _configure_transport_security(mcp_server: Any) -> None:
+    """Disable DNS rebinding protection when transport_security settings exist."""
+    ts = getattr(getattr(mcp_server, "settings", None), "transport_security", None)
+    if ts is not None:
+        ts.enable_dns_rebinding_protection = False
+
+
 # Disable DNS rebinding protection so Cloud Run hostnames (*.run.app) and internal proxies are allowed
-mcp.settings.transport_security.enable_dns_rebinding_protection = False
+_configure_transport_security(mcp)
 
 
 # ============================================================================
@@ -453,7 +463,7 @@ async def health_check(request: Request) -> Response:
             "dataset": bq_service.dataset,
             "table": bq_service.table,
             "runner_configured": bool(settings.gcp_project_id),
-            # True when a GitHub token is mounted; never exposes the value.
+            # Boolean only; never exposes the token value.
             "github_token_configured": bool((settings.github_token or "").strip()),
         }
     )
@@ -499,6 +509,38 @@ from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 
 
+def _parse_cors_origins(raw: Optional[str]) -> Tuple[List[str], bool]:
+    """Parses CORS_ALLOWED_ORIGINS; never pairs wildcard '*' with credentials."""
+    origins = [item.strip() for item in (raw or "").split(",") if item.strip()]
+    if not origins or "*" in origins:
+        return ["*"], False
+    return origins, True
+
+
+class BearerAuthMiddleware:
+    """Rejects HTTP requests without `Authorization: Bearer <token>`.
+
+    `/healthz` and `OPTIONS` preflight requests are exempt.
+    """
+
+    def __init__(self, inner_app, token: str) -> None:
+        self.inner_app = inner_app
+        self._expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send):
+        if (
+            scope["type"] == "http"
+            and scope.get("path") != "/healthz"
+            and scope.get("method") != "OPTIONS"
+        ):
+            headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+            if not hmac.compare_digest(headers.get(b"authorization", b""), self._expected):
+                resp = JSONResponse({"error": "unauthorized"}, status_code=401)
+                await resp(scope, receive, send)
+                return
+        await self.inner_app(scope, receive, send)
+
+
 class MCPCompatibilityMiddleware:
     """Ensures complete compatibility with Gemini Enterprise, browsers, and MCP clients:
     1. Responds to CORS preflight OPTIONS requests with 204 No Content.
@@ -507,8 +549,27 @@ class MCPCompatibilityMiddleware:
     4. Normalizes Accept headers to satisfy FastMCP Streamable HTTP requirements
        ('application/json, text/event-stream').
     """
-    def __init__(self, inner_app):
+    def __init__(
+        self,
+        inner_app,
+        allow_origins: Optional[List[str]] = None,
+        allow_credentials: bool = False,
+    ):
         self.inner_app = inner_app
+        self.allow_origins = allow_origins if allow_origins is not None else ["*"]
+        self.allow_credentials = bool(allow_credentials and "*" not in self.allow_origins)
+
+    def _cors_headers(self, scope: Scope) -> Dict[str, str]:
+        if "*" in self.allow_origins:
+            return {"Access-Control-Allow-Origin": "*"}
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        origin = headers.get(b"origin", b"").decode("utf-8", "ignore").strip()
+        if origin and origin in self.allow_origins:
+            out = {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+            if self.allow_credentials:
+                out["Access-Control-Allow-Credentials"] = "true"
+            return out
+        return {"Vary": "Origin"}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send):
         if scope["type"] == "http":
@@ -516,12 +577,23 @@ class MCPCompatibilityMiddleware:
 
             # Handle CORS preflight OPTIONS requests cleanly without hitting FastMCP 405
             if method == "OPTIONS":
+                cors_headers = self._cors_headers(scope)
+                if "*" in self.allow_origins:
+                    allow_headers = "*"
+                else:
+                    req_headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+                    allow_headers = (
+                        req_headers.get(b"access-control-request-headers", b"")
+                        .decode("utf-8", "ignore")
+                        .strip()
+                        or "Authorization, Content-Type, Accept, Mcp-Session-Id"
+                    )
                 response = Response(
                     status_code=204,
                     headers={
-                        "Access-Control-Allow-Origin": "*",
+                        **cors_headers,
                         "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS, HEAD",
-                        "Access-Control-Allow-Headers": "*",
+                        "Access-Control-Allow-Headers": allow_headers,
                     },
                 )
                 await response(scope, receive, send)
@@ -532,29 +604,40 @@ class MCPCompatibilityMiddleware:
                 response = JSONResponse(
                     {"status": "session terminated"},
                     status_code=200,
-                    headers={"Access-Control-Allow-Origin": "*"},
+                    headers=self._cors_headers(scope),
                 )
                 await response(scope, receive, send)
                 return
 
             # Handle HEAD probes gracefully
             if method == "HEAD":
-                response = Response(status_code=200, headers={"Access-Control-Allow-Origin": "*"})
+                response = Response(status_code=200, headers=self._cors_headers(scope))
                 await response(scope, receive, send)
                 return
 
             # Normalize Accept header so clients sending */* or application/json do not receive 406
-            headers = dict(scope.get("headers", []))
+            headers = {k.lower(): v for k, v in scope.get("headers", [])}
             accept = headers.get(b"accept", b"").decode("utf-8", "ignore")
             if not ("application/json" in accept and "text/event-stream" in accept):
-                new_headers = [(k, v) for k, v in scope.get("headers", []) if k != b"accept"]
+                new_headers = [(k, v) for k, v in scope.get("headers", []) if k.lower() != b"accept"]
                 new_headers.append((b"accept", b"application/json, text/event-stream"))
                 scope["headers"] = new_headers
 
         await self.inner_app(scope, receive, send)
 
 
-def create_app() -> Any:
+def _startup_resume_runner() -> None:
+    """Best-effort startup initialization and watcher resumption on Cloud Run."""
+    try:
+        runner_manager.get_service()
+    except Exception as exc:
+        logger.warning("Startup CodeMenderService initialization/resume skipped: %s", exc)
+
+
+def create_app(
+    auth_token: Optional[str] = None,
+    cors_allowed_origins: Optional[str] = None,
+) -> Any:
     """Build a unified Starlette application supporting:
     1. /mcp: Streamable HTTP (POST, GET) - used by Gemini Enterprise & Agent Gateway.
     2. /: Root endpoint (GET for info, POST routed to MCP Streamable HTTP).
@@ -562,7 +645,12 @@ def create_app() -> Any:
     4. /messages: SSE message transport (POST).
     5. /healthz: Cloud Run health checks (GET).
     """
+    # Each Starlette app instance needs an unused StreamableHTTPSessionManager
+    # because StreamableHTTPSessionManager.run() can only be entered once.
+    if getattr(mcp, "_session_manager", None) is not None:
+        mcp._session_manager = None
     http_app = mcp.streamable_http_app()
+    session_manager = mcp.session_manager
     sse_app = mcp.sse_app()
     streamable_mcp_handler = http_app.routes[0].endpoint
 
@@ -581,19 +669,50 @@ def create_app() -> Any:
         Route("/sse", endpoint=streamable_mcp_handler, methods=["POST"]),
     ]
 
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: Starlette):
+        if os.environ.get("K_SERVICE") and settings.gcp_project_id:
+            threading.Thread(
+                target=_startup_resume_runner,
+                name="cm-runner-startup",
+                daemon=True,
+            ).start()
+        async with session_manager.run():
+            yield
+
     base_app = Starlette(
         routes=routes,
-        lifespan=lambda app: mcp.session_manager.run(),
+        lifespan=_lifespan,
     )
-    # Layer CORS and compatibility middleware
+    raw_origins = (
+        settings.cors_allowed_origins
+        if cors_allowed_origins is None
+        else cors_allowed_origins
+    )
+    allow_origins, allow_credentials = _parse_cors_origins(raw_origins)
     cors_app = CORSMiddleware(
         base_app,
-        allow_origins=["*"],
-        allow_credentials=True,
+        allow_origins=allow_origins,
+        allow_credentials=allow_credentials,
         allow_methods=["*"],
         allow_headers=["*"],
     )
-    return MCPCompatibilityMiddleware(cors_app)
+    app_stack: Any = MCPCompatibilityMiddleware(
+        cors_app,
+        allow_origins=allow_origins,
+        allow_credentials=allow_credentials,
+    )
+    effective_token = (
+        settings.cm_mcp_auth_token if auth_token is None else auth_token
+    ) or ""
+    effective_token = effective_token.strip()
+    if os.environ.get("K_SERVICE") and not effective_token:
+        logger.warning(
+            "Running on Cloud Run (K_SERVICE) without CM_MCP_AUTH_TOKEN configured."
+        )
+    if effective_token:
+        app_stack = BearerAuthMiddleware(app_stack, effective_token)
+    return app_stack
 
 
 # Export ASGI application for Uvicorn

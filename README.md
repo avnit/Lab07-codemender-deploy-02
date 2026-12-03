@@ -1,6 +1,6 @@
 # [7] Using AI for Sec Ops — Security Agent Lab & Grading Skill (`lab_7`)
 
-Authoritative repository for **[7] Using AI for Sec Ops - Creating your Sec Agent Lab** (*Wiz & CodeMender MCP · Security Agent Lab*), containing the **CodeMender Security MCP Server**, **CodeMender Ephemeral Runner**, and the on-demand **Goal-Based Verification & Grading Skill** (`verify-deployment`).
+Authoritative repository for **[7] Using AI for Sec Ops - Creating your Sec Agent Lab** (*CodeMender MCP · Security Agent Lab*, with optional Wiz support), containing the **CodeMender Security MCP Server**, **CodeMender Ephemeral Runner**, and the on-demand **Goal-Based Verification & Grading Skill** (`verify-deployment`).
 
 ---
 
@@ -15,7 +15,11 @@ Lab07-codemender-deploy-02/
 │           └── scripts/
 │               ├── verify_environment.py         # Main Lab 7 verification engine & Web Assessor client
 │               ├── verify_lab.py                 # CLI alias entrypoint for verify_environment.py
-│               └── verify_report_signature.py    # Local cryptographic OIDC JWT signature validator
+│               ├── verify_report_signature.py    # Local cryptographic OIDC JWT signature validator
+│               └── test_verify_environment.py    # Unit tests for verify_environment.py
+├── .github/
+│   └── workflows/
+│       └── ci.yml                                # Root CI: codemender-mcp, runner, shell, verifier & docs tests
 ├── codemender-mcp/                               # 14-tool FastMCP Cloud Run server (CodeMender, BQ, Logging)
 ├── codemender-runner-mcp/                        # Isolated Cloud Run Job execution sandbox & Terraform modules
 ├── deploy.sh                                     # One-command deploy of both Cloud Run services (gcloud only)
@@ -27,7 +31,7 @@ Lab07-codemender-deploy-02/
 
 ## Deploying Both Cloud Run Services (`deploy.sh`)
 
-A single script at the repository root deploys both MCP servers and everything they depend on. It needs only `gcloud` and `bq` (no Terraform, no Docker), never prompts, and does **not** ask for a GitHub owner or repository: the target repository is an argument of the MCP tools.
+A single script at the repository root deploys both MCP servers and everything they depend on. It needs only `gcloud`, `bq`, and `python3` (no Terraform, no Docker), never prompts, and does **not** ask for a GitHub owner or repository: the target repository is an argument of the MCP tools. Wiz integration was removed from `codemender-mcp`, so deployment is Wiz-free and requires no Wiz secrets or connectors.
 
 ```bash
 gcloud config set project <PROJECT_ID>
@@ -39,7 +43,7 @@ gcloud config set project <PROJECT_ID>
 | Cloud Run service | `codemender-runner-mcp` | `codemender-runner-mcp/` (`docker/mcp.Dockerfile`) |
 | Cloud Run service | `codemender-mcp` | `codemender-mcp/` (`Dockerfile`) |
 | Cloud Run Job (sandbox both services dispatch to) | `codemender-runner` | `codemender-runner-mcp/` (`cloudbuild.yaml`) |
-| Shared | Artifact Registry `codemender-runner`, bucket `codemender-reports-<project>`, BigQuery dataset `codemender` | created if missing |
+| Shared | Artifact Registry `codemender-runner`, bucket `codemender-reports-<project>`, BigQuery dataset `codemender` (`jobs` + `${BQ_TABLE}`) | created/reconciled if missing |
 
 Common variations:
 
@@ -48,10 +52,18 @@ Common variations:
 ./deploy.sh --only runner-mcp               # only codemender-runner-mcp
 ./deploy.sh --skip-runner-job               # services only; the job already exists
 GITHUB_TOKEN=<token> ./deploy.sh            # optional: private repos + fix PRs (stored in Secret Manager)
-./deploy.sh --allow-unauthenticated         # public URLs (default is IAM-only, roles/run.invoker)
+./deploy.sh --allow-unauthenticated         # public URLs protected by CM_MCP_AUTH_TOKEN (default is IAM-only)
 ```
 
-Optional values are read from the environment or from `codemender-mcp/.env`; run `./deploy.sh --help` for the full list. The script is idempotent: re-running it rebuilds only images whose source changed.
+Key deployment behaviors implemented by [`deploy.sh`](deploy.sh):
+- **Non-interactive BigQuery schema reconciliation:** Runs all `bq` calls with `--headless` (`</dev/null`), ensures both `jobs` (17 columns) and `${BQ_TABLE}` (default `findings`, 38 `NULLABLE` columns read from [`codemender-mcp/services/runner/store.py`](codemender-mcp/services/runner/store.py)) exist, relaxes any legacy `REQUIRED` columns (such as `created_at`) to `NULLABLE`, and passes `BQ_TABLE=${BQ_TABLE}` to **both** `codemender-runner-mcp` and `codemender-mcp`.
+- **Dataset-scoped IAM & Secret reuse:** Grants dataset-scoped `roles/bigquery.dataEditor` on `${BQ_DATASET}` (plus `roles/bigquery.jobUser`, `roles/run.viewer`, `roles/logging.logWriter`, bucket `roles/storage.objectUser`, job `roles/run.jobsExecutorWithOverrides`, and `roles/logging.viewer` on `codemender-mcp`). When `GITHUB_TOKEN` is unset and `codemender-github-token` is absent, reuses an existing `github-token` or `github-mcp-pat` secret if present, and omits `--set-secrets` when empty so existing mounts are never cleared.
+- **Public URL auth & Org Policy fallback:** When `--allow-unauthenticated` is passed, provisions or reuses `codemender-mcp-auth-token` in Secret Manager and mounts `CM_MCP_AUTH_TOKEN` on **both** `codemender-runner-mcp` and `codemender-mcp`. If `--allow-unauthenticated` is rejected by a Domain Restricted Sharing Organization Policy, automatically retries with `--no-invoker-iam-check`.
+- **Warm instances for job watchers:** Defaults `MCP_MIN_INSTANCES=1` and `RUNNER_MCP_MIN_INSTANCES=1` (with `--no-cpu-throttling` and `--cpu-boost`) so background job watcher threads are not scaled to zero (set `MCP_MIN_INSTANCES=0` to override).
+
+Optional values are read from the environment or from [`codemender-mcp/.env.example`](codemender-mcp/.env.example) (`codemender-mcp/.env`); run `./deploy.sh --help` for the full list. The script is idempotent: re-running it rebuilds only images whose source changed.
+
+For subproject-specific guides, see [`codemender-mcp/README.md`](codemender-mcp/README.md) and [`codemender-mcp/DEPLOYMENT_AND_TESTING_GUIDE.md`](codemender-mcp/DEPLOYMENT_AND_TESTING_GUIDE.md).
 
 ---
 
@@ -62,11 +74,20 @@ All 5 sequential goals combine to **100 total points** (weighted by student effo
 | Goal Identifier | Description | Total Points | Rubric Steps |
 | :--- | :--- | :---: | :--- |
 | `goal-1-target-app-deployment` | **Goal 1: Deploy Vulnerable Target App & GitHub Branch Protection** | 15 pts | GCP APIs & Build IAM (3 pts), `watchlist` Multi-Container Cloud Run (4 pts), Live `CM-0001`/`CM-0002` Baseline (4 pts), GitHub Repo & `main` Protection (4 pts) |
-| `goal-2-codemender-mcp-deployment` | **Goal 2: Deploy CodeMender MCP Server, Runner Sandbox & Seed BigQuery** | 25 pts | BQ Dataset, GCS Bucket & IAM (6 pts), `codemender-mcp-server` & `codemender-runner` (7 pts), GE Transport & 14 Tools (6 pts), Seeded Findings & SQL Guardrail (6 pts) |
-| `goal-3-enterprise-mcp-connectors` | **Goal 3: Configure Wiz, GitHub & Cloud Logging MCP Connectors** | 20 pts | Wiz Onboarding & Secrets (5 pts), GitHub PAT & GE Custom MCP Org Policy (5 pts), Cloud Logging Remote MCP (5 pts), Seeded `logs/codemender` Correlation (5 pts) |
+| `goal-2-codemender-mcp-deployment` | **Goal 2: Deploy CodeMender MCP Server, Runner Sandbox & Seed BigQuery** | 25 pts | BQ Dataset, GCS Bucket & Dataset-Scoped IAM (6 pts), `codemender-mcp` / `codemender-mcp-server` & `codemender-runner` (7 pts), GE Transport & 14 Tools (6 pts), Seeded Findings & SQL Guardrail (6 pts) |
+| `goal-3-enterprise-mcp-connectors` | **Goal 3: Configure Wiz (Optional), GitHub & Cloud Logging MCP Connectors** | 20 pts | Optional Wiz Onboarding & Secrets (`SKIPPED` 0 pts when absent, or 5 pts if configured), GitHub PAT & GE Custom MCP Org Policy (6 pts / 5 pts), Cloud Logging Remote MCP (7 pts / 5 pts), Seeded `logs/codemender` Correlation (7 pts / 5 pts) |
 | `goal-4-hitl-remediation` | **Goal 4: Human-in-the-Loop Remediation & Sandbox Verification (`CM-0001`)** | 15 pts | Remediation Branch & PR (4 pts), Parameterized SQL Fix in `app/db.py` (5 pts), Sandbox Validation Audit Trail (4 pts), Human Merge Guardrail (2 pts) |
 | `goal-5-cloud-armor-protection` | **Goal 5: Cloud Armor WAF & Ingress Lockdown (`watchlist`)** | 25 pts | Cloud Run LB Ingress & IaC (6 pts), Cloud Armor Default Deny & SQLi/LFI WAF (7 pts), Serverless NEG & External ALB (6 pts), Live `403` Blocking & Log Audit (6 pts) |
 | **Total (Passing: 90 / 100)** | **All 5 Lab 7 Goals Combined** | **100 pts** | **20 Steps / 37 Verification Checks** |
+
+---
+
+## Continuous Integration (`.github/workflows/ci.yml`)
+
+The root GitHub Actions workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) validates both subprojects and repository hygiene on push and pull requests to `main`:
+- **`codemender-mcp`**: Installs [`codemender-mcp/requirements-dev.txt`](codemender-mcp/requirements-dev.txt) and runs `pytest tests services/runner codemender -v`.
+- **`codemender-runner-mcp`**: Installs workspace packages and runs `make test` plus `scripts/tests`.
+- **`repo-checks`**: Runs `bash -n` on all `.sh` files, `py_compile` + unit tests for `verify_environment.py`, and repo-wide Markdown link/anchor validation via [`codemender-runner-mcp/scripts/tests/test_docs_links.py`](codemender-runner-mcp/scripts/tests/test_docs_links.py).
 
 ---
 

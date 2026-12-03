@@ -38,6 +38,9 @@ locals {
     replace(replace(trimspace(var.github_owner), "https://github.com/", ""), "http://github.com/", ""),
     "/"
   )
+  enable_wif = var.enable_wif != null ? var.enable_wif : (
+    local.normalized_github_owner != "" || length(var.github_repositories) > 0 || var.execution_mode == "local"
+  )
 }
 
 provider "google" {

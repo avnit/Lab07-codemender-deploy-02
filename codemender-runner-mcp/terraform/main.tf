@@ -22,6 +22,7 @@ locals {
 
 module "wif" {
   source = "./modules/wif"
+  count  = local.enable_wif ? 1 : 0
 
   gcp_project_id              = var.gcp_project_id
   gcp_region                  = var.gcp_region

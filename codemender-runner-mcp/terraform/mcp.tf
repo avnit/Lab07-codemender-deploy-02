@@ -28,6 +28,7 @@ module "mcp" {
   auto_build_image             = var.auto_build_image
   image_tag                    = var.mcp_image_tag
   bq_dataset_id                = var.mcp_bq_dataset_id
+  bq_table                     = var.mcp_bq_table
   bq_location                  = var.mcp_bq_location
   github_token_secret_id       = var.mcp_github_token_secret_id
   auth_token_secret_id         = var.mcp_auth_token_secret_id

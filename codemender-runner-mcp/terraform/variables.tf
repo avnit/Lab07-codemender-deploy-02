@@ -168,10 +168,16 @@ variable "auto_build_image" {
 
 # --- WIF Scoping & Target Repositories ---
 
+variable "enable_wif" {
+  type        = bool
+  default     = null
+  description = "Whether to provision Workload Identity Federation (module.wif) for GitHub Actions OIDC. When null (default), enabled only when github_owner or github_repositories is provided, or when execution_mode is 'local'; disabled automatically for Cloud Run deployments when github_owner is omitted."
+}
+
 variable "github_owner" {
   type        = string
   default     = ""
-  description = "GitHub organization name (e.g. 'my-org') or username (e.g. 'octocat'). Required if github_scope_type is 'org' or 'user'."
+  description = "Optional GitHub organization name (e.g. 'my-org') or username (e.g. 'octocat') for GitHub Actions WIF. Not required when deploying Cloud Run Jobs / MCP server without GitHub Actions WIF."
 }
 
 variable "github_scope_type" {
@@ -242,6 +248,12 @@ variable "mcp_bq_dataset_id" {
   type        = string
   default     = "codemender"
   description = "BigQuery dataset for MCP jobs and findings."
+}
+
+variable "mcp_bq_table" {
+  type        = string
+  default     = "findings"
+  description = "BigQuery findings table name inside mcp_bq_dataset_id."
 }
 
 variable "mcp_bq_location" {

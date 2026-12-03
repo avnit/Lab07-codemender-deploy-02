@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import copy
 import datetime
+import logging
 import threading
 from typing import Any, Iterable, Optional, Protocol
+
+logger = logging.getLogger(__name__)
+
+_FINDING_ID_ALIASES = ("finding_id", "issue_id", "wiz_issue_id", "id")
 
 # Column name -> BigQuery type. Order defines the table schema.
 JOB_SCHEMA: dict[str, str] = {
@@ -36,6 +41,8 @@ JOB_SCHEMA: dict[str, str] = {
 FINDING_SCHEMA: dict[str, str] = {
     "finding_id": "STRING",
     "issue_id": "STRING",
+    "id": "STRING",
+    "wiz_issue_id": "STRING",
     "event_type": "STRING",
     "session_id": "STRING",
     "scan_job_id": "STRING",
@@ -68,7 +75,6 @@ FINDING_SCHEMA: dict[str, str] = {
     "patch_branch": "STRING",
     "patch_commit": "STRING",
     "pr_url": "STRING",
-    "wiz_issue_id": "STRING",
     "last_job_id": "STRING",
     "created_at": "TIMESTAMP",
     "updated_at": "TIMESTAMP",
@@ -76,9 +82,10 @@ FINDING_SCHEMA: dict[str, str] = {
 
 # Columns returned by list_findings (large blobs omitted).
 FINDING_SUMMARY_COLUMNS = (
-    "finding_id", "scan_job_id", "repo", "ref", "commit_sha", "fingerprint", "rule_id", "severity",
-    "message", "file_path", "start_line", "end_line", "status",
-    "verify_status", "fix_status", "pr_url", "updated_at",
+    "finding_id", "issue_id", "id", "wiz_issue_id", "scan_job_id", "repo", "ref",
+    "commit_sha", "fingerprint", "rule_id", "severity", "message", "file_path",
+    "start_line", "end_line", "status", "verify_status", "fix_status", "pr_url",
+    "updated_at",
 )
 
 
@@ -108,6 +115,25 @@ def _check_columns(fields: Iterable[str], schema: dict[str, str]) -> None:
   unknown = [f for f in fields if f not in schema]
   if unknown:
     raise ValueError(f"Unknown column(s): {unknown}")
+
+
+def _normalize_finding_dict(row: dict[str, Any]) -> dict[str, Any]:
+  """Backfills canonical finding fields from legacy or seeded aliases."""
+  out = {
+      k: (v.isoformat() if isinstance(v, datetime.datetime) else v)
+      for k, v in row.items()
+  }
+  if not out.get("finding_id"):
+    canon = out.get("issue_id") or out.get("id") or out.get("wiz_issue_id")
+    if canon:
+      out["finding_id"] = canon
+  if not out.get("repo") and out.get("repository"):
+    out["repo"] = out["repository"]
+  if not out.get("rule_id") and (out.get("cwe_id") or out.get("vulnerability_type")):
+    out["rule_id"] = out.get("cwe_id") or out.get("vulnerability_type")
+  if out.get("start_line") is None and out.get("line_number") is not None:
+    out["start_line"] = out["line_number"]
+  return out
 
 
 class InMemoryStore:
@@ -141,21 +167,41 @@ class InMemoryStore:
       return [copy.deepcopy(j) for j in self.jobs.values()
               if j.get("status") == status][:limit]
 
+  def _find_key(self, finding_id: str) -> Optional[str]:
+    if not finding_id:
+      return None
+    if finding_id in self.findings:
+      return finding_id
+    for key, candidate in self.findings.items():
+      if any(candidate.get(col) == finding_id for col in _FINDING_ID_ALIASES):
+        return key
+    return None
+
   def insert_findings(self, rows: list[dict[str, Any]]) -> None:
     with self._lock:
       for row in rows:
         _check_columns(row, FINDING_SCHEMA)
-        self.findings[row["finding_id"]] = copy.deepcopy(row)
+        key = (
+            row.get("finding_id")
+            or row.get("issue_id")
+            or row.get("id")
+            or row.get("wiz_issue_id")
+        )
+        if not key:
+          raise ValueError(
+              "Finding row requires one of 'finding_id', 'issue_id', 'id', or 'wiz_issue_id'."
+          )
+        stored = copy.deepcopy(row)
+        if not stored.get("finding_id"):
+          stored["finding_id"] = str(key)
+        self.findings[str(key)] = stored
 
   def get_finding(self, finding_id: str) -> Optional[dict[str, Any]]:
     with self._lock:
-      row = self.findings.get(finding_id)
-      if not row:
+      key = self._find_key(finding_id)
+      if key is None:
         return None
-      out = copy.deepcopy(row)
-      if not out.get("repo") and out.get("repository"):
-        out["repo"] = out["repository"]
-      return out
+      return _normalize_finding_dict(copy.deepcopy(self.findings[key]))
 
   def list_findings(self, repo="", status="", scan_job_id="", limit=100):
     with self._lock:
@@ -169,10 +215,16 @@ class InMemoryStore:
         if scan_job_id and f.get("scan_job_id") != scan_job_id:
           continue
         summary = {k: f.get(k) for k in FINDING_SUMMARY_COLUMNS}
+        if not summary.get("finding_id"):
+          summary["finding_id"] = (
+              f.get("issue_id") or f.get("id") or f.get("wiz_issue_id")
+          )
         if not summary.get("repo") and eff_repo:
           summary["repo"] = eff_repo
         if not summary.get("rule_id"):
           summary["rule_id"] = f.get("cwe_id") or f.get("vulnerability_type")
+        if not summary.get("message"):
+          summary["message"] = f.get("description") or f.get("title")
         if summary.get("start_line") is None and f.get("line_number") is not None:
           summary["start_line"] = f.get("line_number")
         rows.append(summary)
@@ -181,13 +233,22 @@ class InMemoryStore:
   def update_finding(self, finding_id: str, fields: dict[str, Any]) -> None:
     _check_columns(fields, FINDING_SCHEMA)
     with self._lock:
-      self.findings[finding_id].update(copy.deepcopy(fields))
+      key = self._find_key(finding_id)
+      if key is None:
+        raise KeyError(finding_id)
+      self.findings[key].update(copy.deepcopy(fields))
 
 
 class BigQueryStore:
-  """`Store` backed by two BigQuery tables: `jobs` and `findings`."""
+  """`Store` backed by two BigQuery tables: `jobs` and the findings table."""
 
-  def __init__(self, project: str, dataset: str, location: str = "US") -> None:
+  def __init__(
+      self,
+      project: str,
+      dataset: str,
+      location: str = "US",
+      findings_table: str = "findings",
+  ) -> None:
     from google.cloud import bigquery  # pylint: disable=import-outside-toplevel
 
     self._bq = bigquery
@@ -195,35 +256,81 @@ class BigQueryStore:
     self._dataset = f"{project}.{dataset}"
     self._location = location
     self._jobs_table = f"{self._dataset}.jobs"
-    self._findings_table = f"{self._dataset}.findings"
+    self._findings_table = f"{self._dataset}.{findings_table}"
 
   # -- schema --------------------------------------------------------------
   def ensure_schema(self) -> None:
-    from google.api_core import exceptions  # pylint: disable=import-outside-toplevel
+    try:
+      from google.cloud.exceptions import Forbidden, NotFound  # pylint: disable=import-outside-toplevel
+    except ImportError:
+      Forbidden = NotFound = ()  # type: ignore[assignment,misc]
+    if not (isinstance(NotFound, type) and issubclass(NotFound, BaseException)):
+      NotFound = type("NotFound", (Exception,), {})  # type: ignore[assignment,misc]
+    if not (isinstance(Forbidden, type) and issubclass(Forbidden, BaseException)):
+      Forbidden = type("Forbidden", (Exception,), {})  # type: ignore[assignment,misc]
 
-    # Look the dataset up before creating it. `create_dataset(exists_ok=True)`
-    # still sends the create call, which needs project-level
-    # `bigquery.datasets.create`; a service account that only has access to
-    # this dataset gets a 403 even though the dataset exists.
     try:
       self._client.get_dataset(self._dataset)
-    except exceptions.NotFound:
+    except NotFound:
       ds = self._bq.Dataset(self._dataset)
       ds.location = self._location
-      self._client.create_dataset(ds, exists_ok=True)
+      try:
+        self._client.create_dataset(ds, exists_ok=True)
+      except Forbidden as exc:
+        raise PermissionError(
+            f"BigQuery dataset {self._dataset!r} does not exist and caller lacks "
+            f"bigquery.datasets.create permission to create it: {exc}"
+        ) from exc
+    except Forbidden as exc:
+      logger.warning(
+          "Cannot inspect BigQuery dataset %s (%s); proceeding to table checks.",
+          self._dataset,
+          exc,
+      )
+
     for table_id, schema in (
         (self._jobs_table, JOB_SCHEMA),
         (self._findings_table, FINDING_SCHEMA),
     ):
-      desired_fields = [self._bq.SchemaField(n, t) for n, t in schema.items()]
-      table = self._bq.Table(table_id, schema=desired_fields)
-      table.time_partitioning = self._bq.TimePartitioning(field="created_at")
-      created = self._client.create_table(table, exists_ok=True)
-      existing_names = {f.name.lower() for f in created.schema}
+      desired_fields = [
+          self._bq.SchemaField(n, t, mode="NULLABLE") for n, t in schema.items()
+      ]
+      try:
+        existing = self._client.get_table(table_id)
+      except NotFound:
+        table = self._bq.Table(table_id, schema=desired_fields)
+        table.time_partitioning = self._bq.TimePartitioning(field="created_at")
+        self._client.create_table(table, exists_ok=True)
+        continue
+
+      target_lower = {n.lower() for n in schema}
+      reconciled = []
+      changed = False
+      for field in existing.schema:
+        if (
+            field.name.lower() in target_lower
+            and str(getattr(field, "mode", "") or "").upper() == "REQUIRED"
+        ):
+          desc = getattr(field, "description", None)
+          subfields = getattr(field, "fields", ())
+          reconciled.append(
+              self._bq.SchemaField(
+                  field.name,
+                  field.field_type,
+                  mode="NULLABLE",
+                  description=desc if isinstance(desc, str) else None,
+                  fields=subfields if isinstance(subfields, (list, tuple)) else (),
+              )
+          )
+          changed = True
+        else:
+          reconciled.append(field)
+
+      existing_names = {f.name.lower() for f in existing.schema}
       missing = [f for f in desired_fields if f.name.lower() not in existing_names]
-      if missing:
-        created.schema = list(created.schema) + missing
-        self._client.update_table(created, ["schema"])
+      if changed or missing:
+        existing.schema = reconciled + missing
+        self._client.update_table(existing, ["schema"])
 
   # -- helpers -------------------------------------------------------------
   def _param(self, name: str, bq_type: str, value: Any):
@@ -259,23 +366,7 @@ class BigQueryStore:
 
   @staticmethod
   def _normalize(row: dict[str, Any]) -> dict[str, Any]:
-    out = {
-        k: (v.isoformat() if isinstance(v, datetime.datetime) else v)
-        for k, v in row.items()
-    }
-    if "repo" in out and not out.get("repo") and out.get("repository"):
-      out["repo"] = out["repository"]
-    if "rule_id" in out and not out.get("rule_id") and (
-        out.get("cwe_id") or out.get("vulnerability_type")
-    ):
-      out["rule_id"] = out.get("cwe_id") or out.get("vulnerability_type")
-    if (
-        "start_line" in out
-        and out.get("start_line") is None
-        and out.get("line_number") is not None
-    ):
-      out["start_line"] = out["line_number"]
-    return out
+    return _normalize_finding_dict(row)
 
   # -- jobs ----------------------------------------------------------------
   def insert_job(self, row: dict[str, Any]) -> None:
@@ -307,7 +398,14 @@ class BigQueryStore:
     for row in rows:
       _check_columns(row, FINDING_SCHEMA)
     job_config = self._bq.LoadJobConfig(
-        schema=[self._bq.SchemaField(n, t) for n, t in FINDING_SCHEMA.items()],
+        schema=[
+            self._bq.SchemaField(n, t, mode="NULLABLE")
+            for n, t in FINDING_SCHEMA.items()
+        ],
+        schema_update_options=[
+            self._bq.SchemaUpdateOption.ALLOW_FIELD_ADDITION,
+            self._bq.SchemaUpdateOption.ALLOW_FIELD_RELAXATION,
+        ],
         write_disposition=self._bq.WriteDisposition.WRITE_APPEND,
     )
     self._client.load_table_from_json(
@@ -317,7 +415,8 @@ class BigQueryStore:
   def get_finding(self, finding_id: str) -> Optional[dict[str, Any]]:
     rows = self._query(
         f"SELECT * FROM `{self._findings_table}`"
-        " WHERE finding_id = @id OR issue_id = @id LIMIT 1",
+        " WHERE finding_id = @id OR issue_id = @id"
+        " OR wiz_issue_id = @id OR id = @id LIMIT 1",
         [self._param("id", "STRING", finding_id)],
     )
     return self._normalize(rows[0]) if rows else None
@@ -325,7 +424,7 @@ class BigQueryStore:
   def list_findings(self, repo="", status="", scan_job_id="", limit=100):
     where, params = [], [self._param("limit", "INT64", limit)]
     if repo:
-      where.append("(repo = @repo OR repository = @repo)")
+      where.append("COALESCE(NULLIF(repo, ''), repository) = @repo")
       params.append(self._param("repo", "STRING", repo))
     for col, val in (("status", status), ("scan_job_id", scan_job_id)):
       if val:
@@ -333,10 +432,12 @@ class BigQueryStore:
         params.append(self._param(col, "STRING", val))
     clause = f"WHERE {' AND '.join(where)}" if where else ""
     select_cols = (
-        "finding_id, scan_job_id, COALESCE(repo, repository) AS repo, ref,"
+        "COALESCE(NULLIF(finding_id, ''), NULLIF(issue_id, ''), NULLIF(id, ''), wiz_issue_id) AS finding_id,"
+        " issue_id, id, wiz_issue_id, scan_job_id,"
+        " COALESCE(NULLIF(repo, ''), repository) AS repo, ref,"
         " commit_sha, fingerprint,"
-        " COALESCE(rule_id, cwe_id, vulnerability_type) AS rule_id, severity,"
-        " COALESCE(message, title) AS message, file_path,"
+        " COALESCE(NULLIF(rule_id, ''), NULLIF(cwe_id, ''), vulnerability_type) AS rule_id, severity,"
+        " COALESCE(NULLIF(message, ''), NULLIF(description, ''), title) AS message, file_path,"
         " COALESCE(start_line, line_number) AS start_line, end_line, status,"
         " verify_status, fix_status, pr_url, updated_at"
     )
@@ -348,5 +449,15 @@ class BigQueryStore:
     return [self._normalize(r) for r in rows]
 
   def update_finding(self, finding_id: str, fields: dict[str, Any]) -> None:
-    self._update(self._findings_table, FINDING_SCHEMA, "finding_id",
-                 finding_id, fields)
+    _check_columns(fields, FINDING_SCHEMA)
+    if not fields:
+      return
+    sets = ", ".join(f"{c} = @{c}" for c in fields)
+    sql = (
+        f"UPDATE `{self._findings_table}` SET {sets}"
+        " WHERE finding_id = @pk_value OR issue_id = @pk_value"
+        " OR wiz_issue_id = @pk_value OR id = @pk_value"
+    )
+    params = [self._param(c, FINDING_SCHEMA[c], v) for c, v in fields.items()]
+    params.append(self._param("pk_value", "STRING", finding_id))
+    self._query(sql, params)

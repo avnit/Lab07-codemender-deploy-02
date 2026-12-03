@@ -30,6 +30,7 @@ if str(_PKG_DIR) not in sys.path:
   sys.path.insert(0, str(_PKG_DIR))
 
 from codemender.cm import (
+    EXIT_BUDGET_EXCEEDED,
     CmAdapter,
     CmResult,
     Finding,
@@ -223,9 +224,15 @@ class TestCmResult(unittest.TestCase):
     def result(exit_code, error=None):
       return CmResult(("cm",), exit_code, "", "", TokenUsage(), error)
 
+    self.assertEqual(EXIT_BUDGET_EXCEEDED, 50)
     self.assertTrue(result(0).ok)
     self.assertFalse(result(1).ok)
+    self.assertFalse(result(50).ok)
     self.assertFalse(result(None, "timed out after 1 s").ok)
+    self.assertTrue(result(50).is_budget_exceeded)
+    self.assertFalse(result(0).is_budget_exceeded)
+    self.assertFalse(result(50, "timed out").is_budget_exceeded)
+    self.assertFalse(result(1).is_budget_exceeded)
 
 
 class TestCmAdapter(unittest.TestCase):

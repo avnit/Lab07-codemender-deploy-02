@@ -31,7 +31,8 @@ class Settings:
     region: Region of the Cloud Run Job.
     job_name: Name of the sandboxed `cm-runner` Cloud Run Job to execute.
     bucket: GCS transit bucket shared with the job (inputs and outputs).
-    bq_dataset: BigQuery dataset holding the `jobs` and `findings` tables.
+    bq_dataset: BigQuery dataset holding the `jobs` and findings tables.
+    bq_table: BigQuery findings table name (default `findings`).
     bq_location: BigQuery dataset location (used when creating the dataset).
     github_token: Token used to clone private repos, push fix branches and
       open pull requests. Never forwarded to the sandbox job.
@@ -50,6 +51,7 @@ class Settings:
   job_name: str = "codemender-runner"
   bucket: str = ""
   bq_dataset: str = "codemender"
+  bq_table: str = "findings"
   bq_location: str = "US"
   github_token: str = dataclasses.field(default="", repr=False)
   github_api_url: str = "https://api.github.com"
@@ -85,6 +87,7 @@ class Settings:
         job_name=_env("CLOUD_RUN_JOB_NAME", "codemender-runner"),
         bucket=_env("GCS_TRANSIT_BUCKET"),
         bq_dataset=_env("BQ_DATASET", "codemender"),
+        bq_table=_env("BQ_TABLE", "findings"),
         bq_location=_env("BQ_LOCATION", "US"),
         github_token=_env("GITHUB_TOKEN"),
         github_api_url=_env("GITHUB_API_URL", "https://api.github.com"),

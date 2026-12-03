@@ -33,17 +33,17 @@ override_resource {
   }
 }
 
-override_resource {
-  target          = module.wif.google_service_account.runner_sa
-  override_during = plan
-  values = {
-    name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
-    email = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
-  }
-}
-
 run "mcp_disabled_by_default" {
   command = plan
+
+  override_resource {
+    target          = module.wif[0].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
 
   assert {
     condition     = length(module.mcp) == 0
@@ -67,6 +67,15 @@ run "mcp_enabled" {
   }
 
   override_resource {
+    target          = module.wif[0].google_service_account.runner_sa
+    override_during = plan
+    values = {
+      name  = "projects/test-codemender-project/serviceAccounts/codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+      email = "codemender-wif-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  override_resource {
     target          = module.mcp[0].google_service_account.mcp_sa
     override_during = plan
     values = {
@@ -82,5 +91,51 @@ run "mcp_enabled" {
   assert {
     condition     = output.mcp_bq_dataset == "test-codemender-project.codemender"
     error_message = "Expected the mcp_bq_dataset root output."
+  }
+
+  assert {
+    condition     = var.mcp_bq_table == "findings"
+    error_message = "Expected default mcp_bq_table to be 'findings'."
+  }
+}
+
+run "mcp_enabled_without_github_owner" {
+  command = plan
+
+  variables {
+    github_owner               = ""
+    enable_mcp_server          = true
+    mcp_bq_table               = "custom_findings"
+    mcp_github_token_secret_id = "gh-token"
+    mcp_auth_token_secret_id   = "mcp-token"
+    mcp_invoker_members        = ["user:dev@example.com"]
+  }
+
+  override_resource {
+    target          = module.mcp[0].google_service_account.mcp_sa
+    override_during = plan
+    values = {
+      email = "codemender-mcp-sa@test-codemender-project.iam.gserviceaccount.com"
+    }
+  }
+
+  assert {
+    condition     = length(module.wif) == 0
+    error_message = "Expected module.wif to be disabled when github_owner is empty."
+  }
+
+  assert {
+    condition     = length(module.mcp) == 1
+    error_message = "Expected module.mcp to deploy cleanly without github_owner."
+  }
+
+  assert {
+    condition     = output.mcp_bq_dataset == "test-codemender-project.codemender"
+    error_message = "Expected mcp_bq_dataset output when github_owner is empty."
+  }
+
+  assert {
+    condition     = var.mcp_bq_table == "custom_findings"
+    error_message = "Expected custom mcp_bq_table variable to be accepted in root plan."
   }
 }

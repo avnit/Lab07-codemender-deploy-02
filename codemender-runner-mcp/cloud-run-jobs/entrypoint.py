@@ -229,8 +229,38 @@ def transit_upload_dir(src_dir: str, uri_prefix: str) -> bool:
 # ==============================================================================
 # 3. Receipt Emission & Preemption / Exit Cleanup (Agreement #3 & #4)
 # ==============================================================================
+def _sync_find_artifacts() -> None:
+  """Ensures report.sarif and findings.json stay paired after find-diff/find-full."""
+  sarif_path = os.path.join(OUTPUT_DIR, "report.sarif")
+  findings_path = os.path.join(OUTPUT_DIR, "findings.json")
+  if os.path.isfile(sarif_path) and not os.path.isfile(findings_path):
+    shutil.copy2(sarif_path, findings_path)
+  elif os.path.isfile(findings_path) and not os.path.isfile(sarif_path):
+    shutil.copy2(findings_path, sarif_path)
+
+
+def _has_valid_partial_sarif() -> bool:
+  """Returns True when a non-empty valid SARIF report exists on disk."""
+  for name in ("report.sarif", "findings.json"):
+    path = os.path.join(OUTPUT_DIR, name)
+    if os.path.isfile(path) and os.path.getsize(path) > 0:
+      try:
+        with open(path, "r", encoding="utf-8") as f:
+          data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("runs"), list):
+          return True
+      except Exception:  # pylint: disable=broad-except
+        continue
+  return False
+
+
 def write_receipt(
-    status: str, exit_code: int, cmd_run: str, error_msg: str = ""
+    status: str,
+    exit_code: int,
+    cmd_run: str,
+    error_msg: str = "",
+    *,
+    partial: bool = False,
 ) -> None:
   """Emits machine-readable receipt.json to OUTPUT_DIR."""
   global RECEIPT_WRITTEN
@@ -288,6 +318,8 @@ def write_receipt(
       "artifacts": artifacts,
       "error": error_msg if error_msg else None,
   }
+  if partial:
+    receipt["partial"] = True
   os.makedirs(OUTPUT_DIR, exist_ok=True)
   with open(RECEIPT_FILE, "w", encoding="utf-8") as f:
     json.dump(receipt, f, indent=2)
@@ -783,13 +815,7 @@ def main(argv: list[str] | None = None) -> int:
         DIFF_WORKERS,
         *passthrough_args,
     ])
-    # Agreement #3: Ensure dual finding artifacts (report.sarif and findings.json)
-    sarif_path = os.path.join(OUTPUT_DIR, "report.sarif")
-    findings_path = os.path.join(OUTPUT_DIR, "findings.json")
-    if os.path.isfile(sarif_path) and not os.path.isfile(findings_path):
-      shutil.copy2(sarif_path, findings_path)
-    elif os.path.isfile(findings_path) and not os.path.isfile(sarif_path):
-      shutil.copy2(findings_path, sarif_path)
+    _sync_find_artifacts()
   elif CMD == "find-full":
     # Full-repository scan (no diff base); used by the MCP server's cm_find.
     stage_rc = stage_workspace(PAYLOAD_URI, CMD, FINDING_URI)
@@ -806,6 +832,7 @@ def main(argv: list[str] | None = None) -> int:
         OUTPUT_DIR,
         *passthrough_args,
     ])
+    _sync_find_artifacts()
   elif CMD == "fix":
     stage_rc = stage_workspace(PAYLOAD_URI, CMD, FINDING_URI)
     if stage_rc != 0:
@@ -854,6 +881,15 @@ def main(argv: list[str] | None = None) -> int:
   if EXIT_CODE == 0:
     log(f"Command '{CMD}' completed successfully (exit_code=0).")
     write_receipt("SUCCESS", 0, CMD, "")
+  elif EXIT_CODE == 50 and _has_valid_partial_sarif():
+    log(f"WARNING: Command '{CMD}' reached budget limit (exit_code=50); partial SARIF captured.")
+    write_receipt(
+        "FAILURE",
+        50,
+        CMD,
+        "cm-runner reached budget limit (exit 50); partial SARIF captured",
+        partial=True,
+    )
   else:
     log(f"ERROR: Command '{CMD}' failed with exit_code={EXIT_CODE}.")
     write_receipt(

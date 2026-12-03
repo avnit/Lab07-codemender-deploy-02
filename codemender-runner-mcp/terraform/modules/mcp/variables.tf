@@ -60,6 +60,12 @@ variable "bq_dataset_id" {
   description = "BigQuery dataset for the `jobs` and `findings` tables (created by the server on startup)."
 }
 
+variable "bq_table" {
+  type        = string
+  default     = "findings"
+  description = "BigQuery findings table name inside bq_dataset_id."
+}
+
 variable "bq_location" {
   type        = string
   default     = "US"

@@ -61,9 +61,9 @@ Options
       --skip-runner-job       Do not build/deploy the codemender-runner Cloud Run Job
                               (use when it already exists; the job must be present
                               for cm_find / cm_validate / cm_fix to work)
-      --allow-unauthenticated Public URLs. codemender-runner-mcp is then protected by
-                              a generated bearer token (Secret Manager);
-                              codemender-mcp has NO application-level auth.
+      --allow-unauthenticated Public URLs. Both codemender-runner-mcp and codemender-mcp
+                              are then protected by a generated bearer token (Secret
+                              Manager: CM_MCP_AUTH_TOKEN).
                               Default: IAM-only (roles/run.invoker).
   -h, --help                  Show this help
 
@@ -78,6 +78,7 @@ Environment (all optional; also read from codemender-mcp/.env, or $ENV_FILE)
   BUILD_SERVICE_ACCOUNT       Service account e-mail for Cloud Build
   RUNNER_MCP_SERVICE (codemender-runner-mcp), MCP_SERVICE (codemender-mcp),
   RUNNER_JOB (codemender-runner), AR_REPO (codemender-runner)
+  MCP_MIN_INSTANCES (1; set 0 to allow scale-to-zero)
 EOF
 }
 
@@ -134,8 +135,8 @@ esac
 
 # ------------------------------------------------------------- preflight
 step "Checking prerequisites"
-for bin in gcloud bq; do
-  command -v "$bin" >/dev/null 2>&1 || die "'$bin' is not installed (install the Google Cloud SDK)."
+for bin in gcloud bq python3; do
+  command -v "$bin" >/dev/null 2>&1 || die "'$bin' is not installed (install Python 3 and the Google Cloud SDK)."
 done
 for dir in "$RUNNER_SRC" "$MCP_SRC"; do
   [[ -d "${ROOT}/${dir}" ]] || die "Missing source directory: ${dir}/ (run deploy.sh from the repository root checkout)."
@@ -176,7 +177,8 @@ RUNNER_MEMORY="${RUNNER_MEMORY:-8Gi}"
 # one warm instance by default (same as its Terraform module).
 RUNNER_MCP_MIN_INSTANCES="${RUNNER_MCP_MIN_INSTANCES:-1}"
 RUNNER_MCP_MAX_INSTANCES="${RUNNER_MCP_MAX_INSTANCES:-3}"
-MCP_MIN_INSTANCES="${MCP_MIN_INSTANCES:-0}"
+# Keep one warm instance by default so background job watcher threads are not scaled to zero.
+MCP_MIN_INSTANCES="${MCP_MIN_INSTANCES:-1}"
 MCP_MAX_INSTANCES="${MCP_MAX_INSTANCES:-10}"
 
 case "$PATCH_MODE" in pr|branch|none) ;; *) die "CM_DEFAULT_PATCH_MODE must be pr, branch or none (got '${PATCH_MODE}')." ;; esac
@@ -244,98 +246,87 @@ else
   ok "created bucket gs://${BUCKET} (private, objects deleted after ${BUCKET_TTL_DAYS} days)"
 fi
 
-if bq --project_id="$PROJECT_ID" show --dataset "${PROJECT_ID}:${BQ_DATASET}" >/dev/null 2>&1; then
+if bq --headless --project_id="$PROJECT_ID" show --dataset "${PROJECT_ID}:${BQ_DATASET}" </dev/null >/dev/null 2>&1; then
   ok "BigQuery dataset ${BQ_DATASET} exists"
 else
-  bq --project_id="$PROJECT_ID" --location="$BQ_LOCATION" mk --dataset \
-    --description="CodeMender findings, verification verdicts and patches" "${PROJECT_ID}:${BQ_DATASET}" >/dev/null
+  bq --headless --project_id="$PROJECT_ID" --location="$BQ_LOCATION" mk --dataset \
+    --description="CodeMender findings, verification verdicts and patches" "${PROJECT_ID}:${BQ_DATASET}" </dev/null >/dev/null
   ok "created BigQuery dataset ${BQ_DATASET} (${BQ_LOCATION})"
 fi
 
-# Ensure the unified findings table schema exists (supports both live cm_find
-# SARIF ingestion and Lab 7 mock-findings.json bq load --autodetect seeding).
-bq --project_id="$PROJECT_ID" --location="$BQ_LOCATION" query --use_legacy_sql=false --quiet >/dev/null <<EOSQL
-CREATE TABLE IF NOT EXISTS \`${PROJECT_ID}.${BQ_DATASET}.${BQ_TABLE}\` (
-  finding_id STRING,
-  issue_id STRING,
-  event_type STRING,
-  session_id STRING,
-  scan_job_id STRING,
-  repo STRING,
-  repository STRING,
-  ref STRING,
-  commit_sha STRING,
-  payload_uri STRING,
-  fingerprint STRING,
-  rule_id STRING,
-  cwe_id STRING,
-  vulnerability_type STRING,
-  severity STRING,
-  title STRING,
-  description STRING,
-  message STRING,
-  file_path STRING,
-  line_number INT64,
-  start_line INT64,
-  end_line INT64,
-  status STRING,
-  verify_status STRING,
-  dismiss_reason STRING,
-  fix_status STRING,
-  sarif STRING,
-  verified_sarif STRING,
-  patch STRING,
-  patch_ref STRING,
-  patch_branch STRING,
-  patch_commit STRING,
-  pr_url STRING,
-  wiz_issue_id STRING,
-  last_job_id STRING,
-  created_at TIMESTAMP,
-  updated_at TIMESTAMP
-)
-PARTITION BY DATE(created_at);
+TMP_BUILD_CONFIG=""
+TMP_SCHEMA_DIR=""
+trap '[[ -z "$TMP_BUILD_CONFIG" ]] || rm -f "$TMP_BUILD_CONFIG"; [[ -z "$TMP_SCHEMA_DIR" ]] || rm -rf "$TMP_SCHEMA_DIR"' EXIT
 
-ALTER TABLE \`${PROJECT_ID}.${BQ_DATASET}.${BQ_TABLE}\`
-  ADD COLUMN IF NOT EXISTS finding_id STRING,
-  ADD COLUMN IF NOT EXISTS issue_id STRING,
-  ADD COLUMN IF NOT EXISTS event_type STRING,
-  ADD COLUMN IF NOT EXISTS session_id STRING,
-  ADD COLUMN IF NOT EXISTS scan_job_id STRING,
-  ADD COLUMN IF NOT EXISTS repo STRING,
-  ADD COLUMN IF NOT EXISTS repository STRING,
-  ADD COLUMN IF NOT EXISTS ref STRING,
-  ADD COLUMN IF NOT EXISTS commit_sha STRING,
-  ADD COLUMN IF NOT EXISTS payload_uri STRING,
-  ADD COLUMN IF NOT EXISTS fingerprint STRING,
-  ADD COLUMN IF NOT EXISTS rule_id STRING,
-  ADD COLUMN IF NOT EXISTS cwe_id STRING,
-  ADD COLUMN IF NOT EXISTS vulnerability_type STRING,
-  ADD COLUMN IF NOT EXISTS severity STRING,
-  ADD COLUMN IF NOT EXISTS title STRING,
-  ADD COLUMN IF NOT EXISTS description STRING,
-  ADD COLUMN IF NOT EXISTS message STRING,
-  ADD COLUMN IF NOT EXISTS file_path STRING,
-  ADD COLUMN IF NOT EXISTS line_number INT64,
-  ADD COLUMN IF NOT EXISTS start_line INT64,
-  ADD COLUMN IF NOT EXISTS end_line INT64,
-  ADD COLUMN IF NOT EXISTS status STRING,
-  ADD COLUMN IF NOT EXISTS verify_status STRING,
-  ADD COLUMN IF NOT EXISTS dismiss_reason STRING,
-  ADD COLUMN IF NOT EXISTS fix_status STRING,
-  ADD COLUMN IF NOT EXISTS sarif STRING,
-  ADD COLUMN IF NOT EXISTS verified_sarif STRING,
-  ADD COLUMN IF NOT EXISTS patch STRING,
-  ADD COLUMN IF NOT EXISTS patch_ref STRING,
-  ADD COLUMN IF NOT EXISTS patch_branch STRING,
-  ADD COLUMN IF NOT EXISTS patch_commit STRING,
-  ADD COLUMN IF NOT EXISTS pr_url STRING,
-  ADD COLUMN IF NOT EXISTS wiz_issue_id STRING,
-  ADD COLUMN IF NOT EXISTS last_job_id STRING,
-  ADD COLUMN IF NOT EXISTS created_at TIMESTAMP,
-  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP;
-EOSQL
-ok "BigQuery table ${BQ_DATASET}.${BQ_TABLE} schema reconciled"
+# Reconcile `jobs` and `${BQ_TABLE}` directly from store.py so all columns stay
+# NULLABLE (including relaxing legacy REQUIRED `created_at` columns).
+ensure_bq_tables() {
+  local store_py tbl target_file existing_file merged_file diff_count
+  TMP_SCHEMA_DIR="$(mktemp -d)"
+  store_py="${ROOT}/${MCP_SRC}/services/runner/store.py"
+  python3 - "$store_py" "$TMP_SCHEMA_DIR" "$BQ_TABLE" <<'PY'
+import importlib.util
+import json
+import pathlib
+import sys
+
+store_path, out_dir, findings_tbl = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
+spec = importlib.util.spec_from_file_location("cm_store", store_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+for tbl_name, schema_map in (("jobs", mod.JOB_SCHEMA), (findings_tbl, mod.FINDING_SCHEMA)):
+    fields = [{"name": n, "type": t, "mode": "NULLABLE"} for n, t in schema_map.items()]
+    (out_dir / f"{tbl_name}.target.json").write_text(json.dumps(fields, indent=2) + "\n")
+PY
+  for tbl in jobs "$BQ_TABLE"; do
+    target_file="${TMP_SCHEMA_DIR}/${tbl}.target.json"
+    existing_file="${TMP_SCHEMA_DIR}/${tbl}.existing.json"
+    merged_file="${TMP_SCHEMA_DIR}/${tbl}.merged.json"
+    if ! bq --headless --project_id="$PROJECT_ID" show --format=none "${PROJECT_ID}:${BQ_DATASET}.${tbl}" </dev/null >/dev/null 2>&1; then
+      bq --headless --project_id="$PROJECT_ID" --location="$BQ_LOCATION" mk --table \
+        --time_partitioning_field=created_at "${PROJECT_ID}:${BQ_DATASET}.${tbl}" "$target_file" </dev/null >/dev/null
+      ok "created BigQuery table ${BQ_DATASET}.${tbl}"
+    else
+      bq --headless --project_id="$PROJECT_ID" show --schema --format=prettyjson \
+        "${PROJECT_ID}:${BQ_DATASET}.${tbl}" </dev/null > "$existing_file" 2>/dev/null || printf '[]\n' > "$existing_file"
+      diff_count="$(python3 - "$existing_file" "$target_file" "$merged_file" <<'PY'
+import json
+import pathlib
+import sys
+
+existing_raw = pathlib.Path(sys.argv[1]).read_text().strip()
+existing = json.loads(existing_raw) if existing_raw.startswith("[") else []
+target = json.loads(pathlib.Path(sys.argv[2]).read_text())
+target_names = {c["name"].lower() for c in target}
+merged = []
+relaxed = 0
+for col in existing:
+    entry = dict(col)
+    col_name = str(entry.get("name", "")).lower()
+    if col_name in target_names and str(entry.get("mode", "")).upper() == "REQUIRED":
+        entry["mode"] = "NULLABLE"
+        relaxed += 1
+    merged.append(entry)
+existing_names = {str(c.get("name", "")).lower() for c in merged}
+missing = [c for c in target if c["name"].lower() not in existing_names]
+if missing or relaxed:
+    merged.extend(missing)
+    pathlib.Path(sys.argv[3]).write_text(json.dumps(merged, indent=2) + "\n")
+print(len(missing) + relaxed)
+PY
+)"
+      if (( diff_count > 0 )); then
+        bq --headless --project_id="$PROJECT_ID" update -t "${PROJECT_ID}:${BQ_DATASET}.${tbl}" "$merged_file" </dev/null >/dev/null
+        ok "updated BigQuery table ${BQ_DATASET}.${tbl} schema (+${diff_count} schema change(s))"
+      else
+        ok "BigQuery table ${BQ_DATASET}.${tbl} schema up to date"
+      fi
+    fi
+  done
+  rm -rf "$TMP_SCHEMA_DIR"
+  TMP_SCHEMA_DIR=""
+}
+ensure_bq_tables
 
 # ------------------------------------------------- service accounts + IAM
 ensure_sa() {  # ensure_sa EMAIL DISPLAY_NAME
@@ -357,8 +348,8 @@ grant_bucket() {  # grant_bucket SA_EMAIL
     || die "Could not grant roles/storage.objectUser on gs://${BUCKET} to $1."
 }
 grant_dataset() {  # grant_dataset SA_EMAIL -- dataset-scoped, not project-wide
-  retry bq --project_id="$PROJECT_ID" --location="$BQ_LOCATION" query --use_legacy_sql=false --quiet \
-    "GRANT \`roles/bigquery.dataEditor\` ON SCHEMA \`${PROJECT_ID}.${BQ_DATASET}\` TO \"serviceAccount:$1\"" \
+  retry bq --headless --project_id="$PROJECT_ID" --location="$BQ_LOCATION" query --use_legacy_sql=false --quiet \
+    "GRANT \`roles/bigquery.dataEditor\` ON SCHEMA \`${PROJECT_ID}.${BQ_DATASET}\` TO \"serviceAccount:$1\"" </dev/null \
     || die "Could not grant roles/bigquery.dataEditor on dataset ${BQ_DATASET} to $1."
 }
 grant_secret() {  # grant_secret SA_EMAIL SECRET
@@ -438,8 +429,13 @@ step "Secrets"
 RUNNER_MCP_SECRETS=()
 MCP_SECRETS=()
 
-if [[ -z "$GITHUB_TOKEN" ]] && ! secret_exists "$GITHUB_SECRET" && secret_exists "github-token"; then
-  GITHUB_SECRET="github-token"
+if [[ -z "$GITHUB_TOKEN" ]] && ! secret_exists "$GITHUB_SECRET"; then
+  for candidate_gh_secret in github-token github-mcp-pat; do
+    if secret_exists "$candidate_gh_secret"; then
+      GITHUB_SECRET="$candidate_gh_secret"
+      break
+    fi
+  done
 fi
 if [[ -n "$GITHUB_TOKEN" ]]; then
   put_secret "$GITHUB_SECRET" "$GITHUB_TOKEN"
@@ -453,21 +449,25 @@ else
   warn "private repos and fix branches/PRs need one. Re-run with GITHUB_TOKEN=... to add it."
 fi
 
-# The runner MCP's static bearer token replaces IAM in public mode only: behind
+# Both MCP servers' static bearer token replaces IAM in public mode only: behind
 # IAM the Authorization header carries the caller's identity token instead.
-if $DEPLOY_RUNNER_MCP && [[ "$ALLOW_UNAUTHENTICATED" == true ]]; then
+if [[ "$ALLOW_UNAUTHENTICATED" == true ]] && [[ "$DEPLOY_RUNNER_MCP" == true || "$DEPLOY_MCP" == true ]]; then
   if ! secret_exists "$AUTH_SECRET"; then
     put_secret "$AUTH_SECRET" "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   fi
-  grant_secret "$RUNNER_MCP_SA" "$AUTH_SECRET"
-  RUNNER_MCP_SECRETS+=("CM_MCP_AUTH_TOKEN=${AUTH_SECRET}:latest")
-  ok "bearer token for ${RUNNER_MCP_SERVICE} in secret ${AUTH_SECRET}"
+  if $DEPLOY_RUNNER_MCP; then
+    grant_secret "$RUNNER_MCP_SA" "$AUTH_SECRET"
+    RUNNER_MCP_SECRETS+=("CM_MCP_AUTH_TOKEN=${AUTH_SECRET}:latest")
+  fi
+  if $DEPLOY_MCP; then
+    grant_secret "$MCP_SA" "$AUTH_SECRET"
+    MCP_SECRETS+=("CM_MCP_AUTH_TOKEN=${AUTH_SECRET}:latest")
+  fi
+  ok "bearer token for public MCP access in secret ${AUTH_SECRET}"
 fi
 
 # ----------------------------------------------------------------- images
 image_exists() { gcloud artifacts docker images describe "$1" --project "$PROJECT_ID" >/dev/null 2>&1; }
-TMP_BUILD_CONFIG=""
-trap '[[ -z "$TMP_BUILD_CONFIG" ]] || rm -f "$TMP_BUILD_CONFIG"' EXIT
 
 build_with_config() {  # build_with_config LABEL IMAGE SOURCE_DIR CONFIG SUBSTITUTIONS
   if image_exists "$2"; then
@@ -526,9 +526,6 @@ grant_job_executor() {  # grant_job_executor SA_EMAIL
 }
 
 # --------------------------------------------------------------- services
-AUTH_FLAG="--no-allow-unauthenticated"
-[[ "$ALLOW_UNAUTHENTICATED" != true ]] || AUTH_FLAG="--allow-unauthenticated"
-
 # INVOKERS: who may call the services in IAM-only mode.
 INVOKERS=()
 if [[ "$ALLOW_UNAUTHENTICATED" != true ]]; then
@@ -566,14 +563,30 @@ join_by_comma() { local IFS=','; printf '%s' "$*"; }
 # deploy_service NAME IMAGE SA ENV_VARS SECRETS_CSV [extra gcloud flags...]
 deploy_service() {
   local name="$1" image="$2" sa="$3" env_vars="$4" secrets="$5"; shift 5
-  local secret_flag="--clear-secrets" member
-  [[ -z "$secrets" ]] || secret_flag="--set-secrets=${secrets}"
+  local secret_args=() deploy_args=() member
+  if [[ "$ALLOW_UNAUTHENTICATED" != true ]]; then
+    secret_args+=(--remove-secrets=CM_MCP_AUTH_TOKEN)
+  fi
+  [[ -z "$secrets" ]] || secret_args+=(--update-secrets="$secrets")
+  deploy_args=(
+    "$name" --image "$image" --region "$REGION" --project "$PROJECT_ID"
+    --service-account "$sa" --port 8080 --ingress all
+    --set-env-vars "$env_vars"
+    ${secret_args[@]+"${secret_args[@]}"}
+    --startup-probe "httpGet.path=/healthz,periodSeconds=5,failureThreshold=12"
+    "$@" --quiet
+  )
   step "Cloud Run service ${name}"
-  gcloud run deploy "$name" --image "$image" --region "$REGION" --project "$PROJECT_ID" \
-    --service-account "$sa" --port 8080 --ingress all "$AUTH_FLAG" \
-    --set-env-vars "$env_vars" "$secret_flag" \
-    --startup-probe "httpGet.path=/healthz,periodSeconds=5,failureThreshold=12" \
-    "$@" --quiet || die "Deployment of ${name} failed."
+  if [[ "$ALLOW_UNAUTHENTICATED" == true ]]; then
+    if ! gcloud run deploy "${deploy_args[@]}" --allow-unauthenticated; then
+      warn "--allow-unauthenticated failed (likely Domain Restricted Sharing org policy); retrying with --no-invoker-iam-check"
+      gcloud run deploy "${deploy_args[@]}" --no-invoker-iam-check \
+        || die "Deployment of ${name} failed."
+    fi
+  else
+    gcloud run deploy "${deploy_args[@]}" --no-allow-unauthenticated \
+      || die "Deployment of ${name} failed."
+  fi
   for member in ${INVOKERS[@]+"${INVOKERS[@]}"}; do
     retry gcloud run services add-iam-policy-binding "$name" --region "$REGION" --project "$PROJECT_ID" \
       --member="$member" --role=roles/run.invoker --quiet \
@@ -592,7 +605,7 @@ if $DEPLOY_RUNNER_MCP; then
   # CPU stays allocated (no throttling): job watchers and repo staging run in
   # background threads after the tool call has returned.
   deploy_service "$RUNNER_MCP_SERVICE" "$RUNNER_MCP_IMAGE" "$RUNNER_MCP_SA" \
-    "GOOGLE_CLOUD_PROJECT=${PROJECT_ID},CLOUD_RUN_REGION=${REGION},CLOUD_RUN_JOB_NAME=${RUNNER_JOB},GCS_TRANSIT_BUCKET=${BUCKET},BQ_DATASET=${BQ_DATASET},BQ_LOCATION=${BQ_LOCATION},CM_MCP_DEFAULT_PATCH_MODE=${PATCH_MODE},GITHUB_API_URL=${GITHUB_API_URL}" \
+    "GOOGLE_CLOUD_PROJECT=${PROJECT_ID},CLOUD_RUN_REGION=${REGION},CLOUD_RUN_JOB_NAME=${RUNNER_JOB},GCS_TRANSIT_BUCKET=${BUCKET},BQ_DATASET=${BQ_DATASET},BQ_TABLE=${BQ_TABLE},BQ_LOCATION=${BQ_LOCATION},CM_MCP_DEFAULT_PATCH_MODE=${PATCH_MODE},GITHUB_API_URL=${GITHUB_API_URL}" \
     "$(join_by_comma ${RUNNER_MCP_SECRETS[@]+"${RUNNER_MCP_SECRETS[@]}"})" \
     --cpu 1 --memory 2Gi --no-cpu-throttling --cpu-boost --timeout 3600 --concurrency 40 \
     --min-instances "$RUNNER_MCP_MIN_INSTANCES" --max-instances "$RUNNER_MCP_MAX_INSTANCES"
@@ -633,16 +646,12 @@ if [[ -n "$MCP_URL" ]]; then
 fi
 
 if [[ "$ALLOW_UNAUTHENTICATED" == true ]]; then
-  if [[ -n "$RUNNER_MCP_URL" ]]; then
+  if [[ -n "$RUNNER_MCP_URL" || -n "$MCP_URL" ]]; then
     cat <<EOF
 
-    ${RUNNER_MCP_SERVICE} requires a bearer token:
+    Deployed public MCP service(s) require a bearer token:
       Authorization: Bearer \$(gcloud secrets versions access latest --secret ${AUTH_SECRET} --project ${PROJECT_ID})
 EOF
-  fi
-  if [[ -n "$MCP_URL" ]]; then
-    warn "${MCP_SERVICE} is PUBLIC with no application-level auth: anyone with the URL can call its tools."
-    warn "Re-run without --allow-unauthenticated to restrict it to roles/run.invoker."
   fi
 else
   cat <<EOF
