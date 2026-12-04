@@ -752,6 +752,13 @@ PY
     --project="${PROJECT_ID}" \
     --format="value(email)" \
     --quiet >/dev/null 2>&1; then
+    if [[ "${DEPLOY_RUNNER}" != "true" ]]; then
+      retry gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+        --member="serviceAccount:${RUNNER_SA_EMAIL}" \
+        --role="roles/aiplatform.user" \
+        --condition=None \
+        --quiet >/dev/null
+    fi
     retry gcloud iam service-accounts add-iam-policy-binding "${RUNNER_SA_EMAIL}" \
       --project="${PROJECT_ID}" \
       --member="serviceAccount:${SA_EMAIL}" \

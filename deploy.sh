@@ -374,6 +374,9 @@ if ! $SKIP_RUNNER_JOB; then
   grant_project "serviceAccount:${RUNNER_SA}" roles/logging.logWriter
   grant_project "serviceAccount:${RUNNER_SA}" roles/aiplatform.user
   ok "runner job identity configured"
+elif gcloud iam service-accounts describe "$RUNNER_SA" --project "$PROJECT_ID" >/dev/null 2>&1; then
+  grant_project "serviceAccount:${RUNNER_SA}" roles/aiplatform.user
+  ok "runner job identity granted roles/aiplatform.user"
 fi
 if $DEPLOY_RUNNER_MCP; then
   ensure_sa "$RUNNER_MCP_SA" "CodeMender runner MCP server"

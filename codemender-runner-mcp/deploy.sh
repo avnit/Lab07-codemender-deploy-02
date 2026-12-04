@@ -291,6 +291,16 @@ if [[ "$MODE" == "code" ]]; then
   confirm "Build images and roll ${JOB_NAME} (job) and ${SERVICE_NAME} (service) to the new code?" || die "Aborted."
   build_images
   step "Rolling out"
+  RUNNER_SA_EMAIL="${PREFIX}-runner-sa@${PROJECT_ID}.iam.gserviceaccount.com"
+  if gcloud iam service-accounts describe "$RUNNER_SA_EMAIL" --project "$PROJECT_ID" >/dev/null 2>&1; then
+    gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+      --member="serviceAccount:${RUNNER_SA_EMAIL}" \
+      --role="roles/aiplatform.user" \
+      --condition=None \
+      --quiet >/dev/null \
+      || die "Could not grant roles/aiplatform.user to serviceAccount:${RUNNER_SA_EMAIL} on project ${PROJECT_ID}."
+    ok "runner SA ${RUNNER_SA_EMAIL} granted roles/aiplatform.user"
+  fi
   gcloud run jobs update "$JOB_NAME" --image "$RUNNER_IMAGE" --region "$REGION" --project "$PROJECT_ID" --quiet >/dev/null
   ok "job ${JOB_NAME} -> ${RUNNER_TAG}"
   gcloud run services update "$SERVICE_NAME" --image "$MCP_IMAGE" --region "$REGION" --project "$PROJECT_ID" --quiet >/dev/null
