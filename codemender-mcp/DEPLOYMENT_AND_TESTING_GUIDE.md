@@ -163,15 +163,15 @@ Run the root deployment script from the repository root (`Lab07-codemender-deplo
 ```
 
 > [!TIP]
-> To allow public ingress without Cloud Run IAM (for example, for Gemini Enterprise with static bearer auth), pass `--allow-unauthenticated`:
+> To allow public ingress without Cloud Run IAM (for example, for Gemini Enterprise with **No Authentication**), pass `--allow-unauthenticated`:
 > ```bash
 > ./deploy.sh -p "${PROJECT_ID}" -r "${REGION}" --allow-unauthenticated
 > ```
-> In public mode, `deploy.sh` generates/reuses Secret Manager secret `codemender-mcp-auth-token`, mounts `CM_MCP_AUTH_TOKEN` on **both** `codemender-runner-mcp` and `codemender-mcp`, and automatically retries with `--no-invoker-iam-check` if a Domain Restricted Sharing Organization Policy blocks `allUsers`.
+> In public mode, `deploy.sh` mounts `CM_MCP_AUTH_TOKEN` (`codemender-mcp-auth-token`) on `codemender-runner-mcp` while leaving `codemender-mcp` without a static bearer token by default (and removes any previously mounted `CM_MCP_AUTH_TOKEN` on redeploy). Pass `--require-auth-token` to also require `CM_MCP_AUTH_TOKEN` on `codemender-mcp`. If a Domain Restricted Sharing Organization Policy blocks `allUsers`, `deploy.sh` automatically retries with `--no-invoker-iam-check`.
 
 ### Option B: Standalone Subproject Deployment (`codemender-mcp/deploy.sh`)
 
-To deploy only from `codemender-mcp/` (zero Terraform and zero `--github-owner`), run [`deploy.sh`](deploy.sh). It auto-detects `../codemender-runner-mcp` (or pass `--runner-dir`), builds the `codemender-runner` Job and the non-root `codemender-mcp` container (`USER appuser`), configures dataset-scoped BigQuery IAM and `jobs` + `${BQ_TABLE}`, sets `MCP_MIN_INSTANCES=1`, and supports `--allow-unauthenticated` with `CM_MCP_AUTH_TOKEN` and `--no-invoker-iam-check` fallback:
+To deploy only from `codemender-mcp/` (zero Terraform and zero `--github-owner`), run [`deploy.sh`](deploy.sh). It auto-detects `../codemender-runner-mcp` (or pass `--runner-dir`), builds the `codemender-runner` Job and the non-root `codemender-mcp` container (`USER appuser`), configures dataset-scoped BigQuery IAM and `jobs` + `${BQ_TABLE}`, sets `MCP_MIN_INSTANCES=1`, grants `roles/run.invoker` to detected Gemini Enterprise / Vertex AI service agents in IAM mode, and supports `--allow-unauthenticated` (plus optional `--require-auth-token`) with `--no-invoker-iam-check` fallback:
 
 ```bash
 cd codemender-mcp
@@ -386,7 +386,8 @@ When registering the custom MCP Action in Gemini Enterprise:
 - **Server URL**: `https://<YOUR_CLOUD_RUN_SERVICE_URL>/mcp` (or `https://<YOUR_CLOUD_RUN_SERVICE_URL>/`)
 - **Transport**: Streamable HTTP
 - **Authentication**:
-  - If deployed with `--allow-unauthenticated`: Configure **Bearer Token** authentication with the `CM_MCP_AUTH_TOKEN` value from Secret Manager (`codemender-mcp-auth-token`).
+  - **Important:** Connect Gemini Enterprise to `codemender-mcp` / `codemender-mcp-server` (14 tools, including `list_codemender_issues`), **not** `codemender-runner-mcp` (7 `cm_*` tools only).
+  - If deployed with `--allow-unauthenticated`: Select **No Authentication** (or pass `--require-auth-token` and configure **Bearer Token** using Secret Manager `codemender-mcp-auth-token`).
   - If deployed with IAM authentication: Configure OIDC / Service Account token authentication and grant `roles/run.invoker` to the Gemini Enterprise service agent (`deploy.sh` auto-detects project Discovery Engine / Vertex AI service agents).
 
 ### B. Claude Desktop / Cursor / Jetski (Direct HTTPS)

@@ -61,10 +61,14 @@ Options
       --skip-runner-job       Do not build/deploy the codemender-runner Cloud Run Job
                               (use when it already exists; the job must be present
                               for cm_find / cm_validate / cm_fix to work)
-      --allow-unauthenticated Public URLs. Both codemender-runner-mcp and codemender-mcp
-                              are then protected by a generated bearer token (Secret
-                              Manager: CM_MCP_AUTH_TOKEN).
+      --allow-unauthenticated Public URLs. codemender-runner-mcp is protected by a
+                              generated bearer token (Secret Manager: CM_MCP_AUTH_TOKEN);
+                              codemender-mcp defaults to no app-level bearer token for
+                              Gemini Enterprise "No Authentication" compatibility (pass
+                              --require-auth-token to also require CM_MCP_AUTH_TOKEN).
                               Default: IAM-only (roles/run.invoker).
+      --require-auth-token    With --allow-unauthenticated, also mount CM_MCP_AUTH_TOKEN
+                              on codemender-mcp (breaks clients without static headers).
   -h, --help                  Show this help
 
 Environment (all optional; also read from codemender-mcp/.env, or $ENV_FILE)
@@ -105,6 +109,7 @@ load_env_file() {
 ONLY="all"
 SKIP_RUNNER_JOB="${SKIP_RUNNER_JOB:-false}"
 ALLOW_UNAUTHENTICATED="${ALLOW_UNAUTHENTICATED:-false}"
+REQUIRE_MCP_AUTH_TOKEN="${REQUIRE_MCP_AUTH_TOKEN:-false}"
 CLI_PROJECT=""; CLI_REGION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -118,12 +123,13 @@ while [[ $# -gt 0 ]]; do
       shift ;;
     --skip-runner-job) SKIP_RUNNER_JOB=true ;;
     --allow-unauthenticated) ALLOW_UNAUTHENTICATED=true ;;
+    --require-auth-token) REQUIRE_MCP_AUTH_TOKEN=true ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; die "Unknown option: $1" ;;
   esac
   shift
 done
-for flag in SKIP_RUNNER_JOB ALLOW_UNAUTHENTICATED; do
+for flag in SKIP_RUNNER_JOB ALLOW_UNAUTHENTICATED REQUIRE_MCP_AUTH_TOKEN; do
   case "${!flag}" in true|false) ;; *) die "${flag} must be 'true' or 'false' (got '${!flag}')." ;; esac
 done
 case "$ONLY" in
@@ -452,17 +458,28 @@ else
   warn "private repos and fix branches/PRs need one. Re-run with GITHUB_TOKEN=... to add it."
 fi
 
-# Both MCP servers' static bearer token replaces IAM in public mode only: behind
-# IAM the Authorization header carries the caller's identity token instead.
-if [[ "$ALLOW_UNAUTHENTICATED" == true ]] && [[ "$DEPLOY_RUNNER_MCP" == true || "$DEPLOY_MCP" == true ]]; then
+# Static bearer token replaces IAM in public mode only: behind IAM the
+# Authorization header carries the caller's identity token instead.
+# codemender-mcp leaves CM_MCP_AUTH_TOKEN unset by default in public mode so
+# Gemini Enterprise Custom MCP ("No Authentication") and OIDC callers are not
+# rejected with HTTP 401; pass --require-auth-token to opt in.
+MOUNT_RUNNER_AUTH=false
+MOUNT_MCP_AUTH=false
+if [[ "$ALLOW_UNAUTHENTICATED" == true ]]; then
+  $DEPLOY_RUNNER_MCP && MOUNT_RUNNER_AUTH=true
+  if $DEPLOY_MCP && [[ "$REQUIRE_MCP_AUTH_TOKEN" == true ]]; then
+    MOUNT_MCP_AUTH=true
+  fi
+fi
+if [[ "$MOUNT_RUNNER_AUTH" == true || "$MOUNT_MCP_AUTH" == true ]]; then
   if ! secret_exists "$AUTH_SECRET"; then
     put_secret "$AUTH_SECRET" "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
   fi
-  if $DEPLOY_RUNNER_MCP; then
+  if [[ "$MOUNT_RUNNER_AUTH" == true ]]; then
     grant_secret "$RUNNER_MCP_SA" "$AUTH_SECRET"
     RUNNER_MCP_SECRETS+=("CM_MCP_AUTH_TOKEN=${AUTH_SECRET}:latest")
   fi
-  if $DEPLOY_MCP; then
+  if [[ "$MOUNT_MCP_AUTH" == true ]]; then
     grant_secret "$MCP_SA" "$AUTH_SECRET"
     MCP_SECRETS+=("CM_MCP_AUTH_TOKEN=${AUTH_SECRET}:latest")
   fi
@@ -567,7 +584,7 @@ join_by_comma() { local IFS=','; printf '%s' "$*"; }
 deploy_service() {
   local name="$1" image="$2" sa="$3" env_vars="$4" secrets="$5"; shift 5
   local secret_args=() deploy_args=() member
-  if [[ "$ALLOW_UNAUTHENTICATED" != true ]]; then
+  if [[ ",${secrets}," != *",CM_MCP_AUTH_TOKEN="* ]]; then
     secret_args+=(--remove-secrets=CM_MCP_AUTH_TOKEN)
   fi
   [[ -z "$secrets" ]] || secret_args+=(--update-secrets="$secrets")
@@ -649,12 +666,16 @@ if [[ -n "$MCP_URL" ]]; then
 fi
 
 if [[ "$ALLOW_UNAUTHENTICATED" == true ]]; then
-  if [[ -n "$RUNNER_MCP_URL" || -n "$MCP_URL" ]]; then
+  if [[ -n "$RUNNER_MCP_URL" || ( -n "$MCP_URL" && "$REQUIRE_MCP_AUTH_TOKEN" == true ) ]]; then
     cat <<EOF
 
-    Deployed public MCP service(s) require a bearer token:
+    Bearer-protected public MCP service(s) require:
       Authorization: Bearer \$(gcloud secrets versions access latest --secret ${AUTH_SECRET} --project ${PROJECT_ID})
 EOF
+  fi
+  if [[ -n "$MCP_URL" && "$REQUIRE_MCP_AUTH_TOKEN" != true ]]; then
+    warn "${MCP_SERVICE} is PUBLIC with no static bearer token (Gemini Enterprise 'No Authentication' compatible)."
+    warn "Pass --require-auth-token for static bearer auth, or re-run without --allow-unauthenticated for IAM-only."
   fi
 else
   cat <<EOF

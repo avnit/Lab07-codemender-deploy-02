@@ -138,7 +138,7 @@ cp .env.example .env
 ```
 
 - **Local runs:** [`config.py`](config.py) reads `.env` automatically.
-- **Cloud Run:** [`../deploy.sh`](../deploy.sh) (at the repo root) and [`deploy.sh`](deploy.sh) (in `codemender-mcp/`) read `.env` without sourcing it and pass configuration to Cloud Run. `GITHUB_TOKEN` and `CM_MCP_AUTH_TOKEN` (when `--allow-unauthenticated` is set) are stored in Secret Manager and mounted via `--set-secrets`, never as plain environment variables.
+- **Cloud Run:** [`../deploy.sh`](../deploy.sh) (at the repo root) and [`deploy.sh`](deploy.sh) (in `codemender-mcp/`) read `.env` without sourcing it and pass configuration to Cloud Run. `GITHUB_TOKEN` and `CM_MCP_AUTH_TOKEN` (for `codemender-runner-mcp` in `--allow-unauthenticated` mode, or `codemender-mcp` when `--require-auth-token` is also passed) are stored in Secret Manager and mounted via `--update-secrets`, never as plain environment variables.
 - **Precedence:** Environment variables already set in your shell override `.env` for local runs; CLI flags override `.env` for `deploy.sh`.
 
 | Variable | Description | Default |
@@ -222,7 +222,7 @@ cd ..
 ./deploy.sh -p "<PROJECT_ID>" -r "us-central1"
 ```
 
-Pass `--only mcp` to deploy only `codemender-mcp`, or `--allow-unauthenticated` to enable public URLs protected by `CM_MCP_AUTH_TOKEN` (Secret Manager `codemender-mcp-auth-token`) with automatic `--no-invoker-iam-check` fallback under Domain Restricted Sharing.
+Pass `--only mcp` to deploy only `codemender-mcp`, or `--allow-unauthenticated` to enable public URLs (`codemender-runner-mcp` uses `CM_MCP_AUTH_TOKEN`; `codemender-mcp` defaults to no static bearer token for Gemini Enterprise **No Authentication** compatibility — add `--require-auth-token` to opt in) with automatic `--no-invoker-iam-check` fallback under Domain Restricted Sharing.
 
 ### Option 2: Standalone Subproject Script (`./deploy.sh`)
 
@@ -231,7 +231,7 @@ Inside `codemender-mcp/`, [`deploy.sh`](deploy.sh) deploys both `codemender-runn
 1. Enables required GCP APIs (`serviceusage`, `cloudresourcemanager`, `iam`, `run`, `bigquery`, `logging`, `storage`, `artifactregistry`, `cloudbuild`, `aiplatform`, `secretmanager`).
 2. Provisions GCS transit bucket `gs://codemender-reports-<PROJECT_ID>`, BigQuery dataset `${BQ_DATASET}`, and `jobs` + `${BQ_TABLE}` tables (`bq --headless </dev/null`, relaxing any `REQUIRED` columns to `NULLABLE`).
 3. Provisions least-privilege service accounts (`codemender-runner-sa` and `codemender-mcp-sa`) with dataset-scoped `roles/bigquery.dataEditor` on `${BQ_DATASET}`, `roles/bigquery.jobUser`, `roles/logging.viewer`, `roles/logging.logWriter`, `roles/run.viewer`, bucket `roles/storage.objectUser`, job `roles/run.jobsExecutorWithOverrides`, and `roles/iam.serviceAccountUser` on the runner SA.
-4. Reuses existing Secret Manager GitHub secrets (`github-token`, `github-mcp-pat`, or `codemender-github-token`) when present, and provisions `codemender-mcp-auth-token` when `--allow-unauthenticated` is passed.
+4. Reuses existing Secret Manager GitHub secrets (`github-token`, `github-mcp-pat`, or `codemender-github-token`) when present, and provisions `codemender-mcp-auth-token` when both `--allow-unauthenticated` and `--require-auth-token` are passed (otherwise removes any stale `CM_MCP_AUTH_TOKEN` mount).
 5. Builds the non-root [`Dockerfile`](Dockerfile) (`USER appuser`) and deploys to Cloud Run with `MCP_MIN_INSTANCES=1`, `--no-cpu-throttling`, `--cpu-boost`, `--session-affinity`, and `--no-invoker-iam-check` fallback if `allUsers` is blocked.
 
 ```bash
@@ -328,7 +328,7 @@ Connect your MCP client to Streamable HTTP (`${SERVICE_URL}/mcp`, recommended) o
 
 ### 1. Claude Desktop / Cursor / Jetski
 - **IAM mode (default):** Use `Bearer $(gcloud auth print-identity-token)` or `gcloud run services proxy codemender-mcp --region us-central1 --port 8080` and connect to `http://localhost:8080/mcp` (or `/sse`).
-- **Public mode (`--allow-unauthenticated`):** Use the Secret Manager bearer token `CM_MCP_AUTH_TOKEN` (`codemender-mcp-auth-token`).
+- **Public mode (`--allow-unauthenticated`):** No `Authorization` header is required on `codemender-mcp` by default (for Gemini Enterprise **No Authentication** compatibility); if deployed with `--require-auth-token`, pass the Secret Manager bearer token `CM_MCP_AUTH_TOKEN` (`codemender-mcp-auth-token`).
 
 ```json
 {

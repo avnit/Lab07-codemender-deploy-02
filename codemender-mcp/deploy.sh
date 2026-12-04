@@ -43,7 +43,7 @@ trap cleanup EXIT
 ENV_KEYS=" GCP_PROJECT_ID PROJECT_ID REGION GCP_REGION SERVICE_NAME BQ_DATASET BQ_TABLE \
 BQ_LOCATION LOG_NAME_FILTER CM_RUNNER_JOB_NAME CM_REPORTS_BUCKET CM_DEFAULT_PATCH_MODE \
 GITHUB_TOKEN GITHUB_API_URL GITHUB_SECRET_NAME AUTH_SECRET GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL \
-ALLOW_UNAUTHENTICATED BUILD_SERVICE_ACCOUNT MCP_MIN_INSTANCES CM_RUNNER_DIR "
+ALLOW_UNAUTHENTICATED REQUIRE_MCP_AUTH_TOKEN INVOKER_MEMBERS BUILD_SERVICE_ACCOUNT MCP_MIN_INSTANCES CM_RUNNER_DIR "
 load_env_file() {
   local file="$1" line key val
   [[ -f "${file}" ]] || return 0
@@ -81,6 +81,8 @@ BQ_TABLE="${BQ_TABLE:-findings}"
 BQ_LOCATION="${BQ_LOCATION:-US}"
 LOG_NAME_FILTER="${LOG_NAME_FILTER:-codemender}"
 ALLOW_UNAUTHENTICATED="${ALLOW_UNAUTHENTICATED:-false}"
+REQUIRE_MCP_AUTH_TOKEN="${REQUIRE_MCP_AUTH_TOKEN:-false}"
+INVOKER_MEMBERS="${INVOKER_MEMBERS:-}"
 BUILD_SERVICE_ACCOUNT="${BUILD_SERVICE_ACCOUNT:-}"
 MCP_MIN_INSTANCES="${MCP_MIN_INSTANCES:-1}"
 
@@ -144,8 +146,11 @@ Runner Build & Sizing Options:
       --force-rebuild               Rebuild runner image even if content-hashed tag exists in Artifact Registry
 
 Authentication & Secrets Options:
-      --allow-unauthenticated       Allow public ingress protected by CM_MCP_AUTH_TOKEN (Secret Manager);
-                                    falls back to --no-invoker-iam-check under Domain Restricted Sharing
+      --allow-unauthenticated       Allow public ingress (defaults to no static bearer token for
+                                    Gemini Enterprise "No Authentication" compatibility; falls back
+                                    to --no-invoker-iam-check under Domain Restricted Sharing)
+      --require-auth-token          With --allow-unauthenticated, also mount CM_MCP_AUTH_TOKEN
+                                    from Secret Manager (breaks clients without static headers)
       --private                     Require GCP IAM authentication on Cloud Run (default)
       --github-token-from-gh        Load GITHUB_TOKEN from 'gh auth token' if GITHUB_TOKEN is unset
       --dry-run                     Print resolved deployment plan without mutating GCP resources
@@ -237,6 +242,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --allow-unauthenticated)
       ALLOW_UNAUTHENTICATED="true"
+      shift
+      ;;
+    --require-auth-token)
+      REQUIRE_MCP_AUTH_TOKEN="true"
       shift
       ;;
     --private|--no-allow-unauthenticated)
@@ -836,7 +845,7 @@ PY
     echo "    GitHub token mounted from secret ${GITHUB_SECRET_NAME}."
   fi
 
-  if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then
+  if [[ "${ALLOW_UNAUTHENTICATED}" == "true" && "${REQUIRE_MCP_AUTH_TOKEN}" == "true" ]]; then
     if ! secret_exists "${AUTH_SECRET}"; then
       upsert_secret "${AUTH_SECRET}" "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     fi
@@ -875,7 +884,7 @@ PY
     DEPLOY_ARGS+=("--build-service-account=${BUILD_SERVICE_ACCOUNT}")
   fi
 
-  if [[ "${ALLOW_UNAUTHENTICATED}" != "true" ]]; then
+  if [[ "${ALLOW_UNAUTHENTICATED}" != "true" || "${REQUIRE_MCP_AUTH_TOKEN}" != "true" ]]; then
     DEPLOY_ARGS+=("--remove-secrets=CM_MCP_AUTH_TOKEN")
   fi
 
@@ -908,25 +917,54 @@ PY
     else
       ALLOW_UNAUTHENTICATED="false"
       echo -e "${YELLOW}    Organization Policy blocked unauthenticated access; falling back to IAM-authenticated mode.${RESET}"
-      CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run services update "${SERVICE_NAME}" \
-        --project="${PROJECT_ID}" \
-        --region="${REGION}" \
-        --remove-secrets=CM_MCP_AUTH_TOKEN \
-        --quiet
+      if [[ "${REQUIRE_MCP_AUTH_TOKEN}" == "true" ]]; then
+        CLOUDSDK_CORE_INTERACTIVE_UX_STYLE=OFF gcloud run services update "${SERVICE_NAME}" \
+          --project="${PROJECT_ID}" \
+          --region="${REGION}" \
+          --remove-secrets=CM_MCP_AUTH_TOKEN \
+          --quiet
+      fi
     fi
   fi
 
-  if [[ "${ALLOW_UNAUTHENTICATED}" != "true" && -n "${CALLER_ACCOUNT}" ]]; then
-    CALLER_MEMBER_PREFIX="user"
-    if [[ "${CALLER_ACCOUNT}" == *.gserviceaccount.com ]]; then
-      CALLER_MEMBER_PREFIX="serviceAccount"
+  if [[ "${ALLOW_UNAUTHENTICATED}" != "true" ]]; then
+    INVOKERS=()
+    if [[ -n "${INVOKER_MEMBERS}" ]]; then
+      IFS=',' read -r -a INVOKERS <<< "${INVOKER_MEMBERS}"
+    else
+      if [[ "${CALLER_ACCOUNT}" == *.gserviceaccount.com ]]; then
+        INVOKERS+=("serviceAccount:${CALLER_ACCOUNT}")
+      elif [[ -n "${CALLER_ACCOUNT}" ]]; then
+        INVOKERS+=("user:${CALLER_ACCOUNT}")
+      fi
+      # Include Gemini Enterprise (Discovery Engine), Vertex AI Agent Engine,
+      # and project IAM users already provisioned in this project so GE custom
+      # MCP calls do not fail with 403 run.routes.invoke denied.
+      PROJECT_IAM_JSON="$(gcloud projects get-iam-policy "${PROJECT_ID}" --format=json 2>/dev/null || true)"
+      for candidate in \
+        "serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-discoveryengine.iam.gserviceaccount.com" \
+        "serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-aiplatform-re.iam.gserviceaccount.com" \
+        "serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-aiplatform.iam.gserviceaccount.com" \
+        "serviceAccount:service-${PROJECT_NUMBER}@gcp-sa-dialogflow.iam.gserviceaccount.com" \
+        "serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"; do
+        if [[ "${PROJECT_IAM_JSON}" == *"\"${candidate}\""* ]]; then
+          INVOKERS+=("${candidate}")
+        fi
+      done
+      while IFS= read -r proj_user; do
+        [[ -z "${proj_user}" || "${proj_user}" == "user:${CALLER_ACCOUNT}" ]] && continue
+        INVOKERS+=("${proj_user}")
+      done < <(grep -oE '"user:[^"]+"' <<< "${PROJECT_IAM_JSON}" | tr -d '"' | sort -u || true)
     fi
-    gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
-      --project="${PROJECT_ID}" \
-      --region="${REGION}" \
-      --member="${CALLER_MEMBER_PREFIX}:${CALLER_ACCOUNT}" \
-      --role="roles/run.invoker" \
-      --quiet >/dev/null 2>&1 || true
+    for invoker_member in ${INVOKERS[@]+"${INVOKERS[@]}"}; do
+      [[ -n "${invoker_member}" ]] || continue
+      retry gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
+        --project="${PROJECT_ID}" \
+        --region="${REGION}" \
+        --member="${invoker_member}" \
+        --role="roles/run.invoker" \
+        --quiet >/dev/null 2>&1 || true
+    done
   fi
 
   SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" \
@@ -967,7 +1005,7 @@ if [[ "${DEPLOY_MCP}" == "true" && -n "${SERVICE_URL}" ]]; then
   fi
   echo ""
   echo -e "${BOLD}MCP Client Configuration (Streamable HTTP /mcp or SSE /sse):${RESET}"
-  if [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then
+  if [[ "${ALLOW_UNAUTHENTICATED}" == "true" && "${REQUIRE_MCP_AUTH_TOKEN}" == "true" ]]; then
     cat <<EOF
 {
   "mcpServers": {
@@ -976,6 +1014,18 @@ if [[ "${DEPLOY_MCP}" == "true" && -n "${SERVICE_URL}" ]]; then
       "headers": {
         "Authorization": "Bearer \$(gcloud secrets versions access latest --secret=${AUTH_SECRET} --project=${PROJECT_ID} --quiet)"
       }
+    }
+  }
+}
+EOF
+  elif [[ "${ALLOW_UNAUTHENTICATED}" == "true" ]]; then
+    echo -e "${YELLOW}  Note: ${SERVICE_NAME} is PUBLIC with no static bearer token (Gemini Enterprise 'No Authentication' compatible).${RESET}"
+    echo -e "${YELLOW}  Pass --require-auth-token for static bearer auth, or --private for IAM-only.${RESET}"
+    cat <<EOF
+{
+  "mcpServers": {
+    "codemender": {
+      "url": "${SERVICE_URL}/mcp"
     }
   }
 }
