@@ -200,7 +200,7 @@ class BearerAuthMiddleware:
 def build_service(settings: Settings) -> CodeMenderService:
   """Wires the production GCP adapters."""
   # pylint: disable=import-outside-toplevel
-  from services.runner.cloud import CloudRunJobDispatcher, GcsTransit
+  from services.runner.cloud import GcsTransit, make_job_dispatcher
   from services.runner.store import BigQueryStore
 
   store = BigQueryStore(
@@ -214,7 +214,7 @@ def build_service(settings: Settings) -> CodeMenderService:
       settings,
       store,
       GcsTransit(settings.project),
-      CloudRunJobDispatcher(settings.project, settings.region, settings.job_name),
+      make_job_dispatcher(settings.project, settings.region, settings.job_name),
   )
 
 

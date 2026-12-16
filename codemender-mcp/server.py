@@ -626,8 +626,13 @@ class MCPCompatibilityMiddleware:
         await self.inner_app(scope, receive, send)
 
 
+def _on_managed_platform() -> bool:
+    """True on Cloud Run (`K_SERVICE`) or in a Kubernetes pod."""
+    return bool(os.environ.get("K_SERVICE") or os.environ.get("KUBERNETES_SERVICE_HOST"))
+
+
 def _startup_resume_runner() -> None:
-    """Best-effort startup initialization and watcher resumption on Cloud Run."""
+    """Best-effort startup initialization and watcher resumption (Cloud Run / Kubernetes)."""
     try:
         runner_manager.get_service()
     except Exception as exc:
@@ -671,7 +676,7 @@ def create_app(
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: Starlette):
-        if os.environ.get("K_SERVICE") and settings.gcp_project_id:
+        if _on_managed_platform() and settings.gcp_project_id:
             threading.Thread(
                 target=_startup_resume_runner,
                 name="cm-runner-startup",
@@ -706,9 +711,9 @@ def create_app(
         settings.cm_mcp_auth_token if auth_token is None else auth_token
     ) or ""
     effective_token = effective_token.strip()
-    if os.environ.get("K_SERVICE") and not effective_token:
+    if _on_managed_platform() and not effective_token:
         logger.warning(
-            "Running on Cloud Run (K_SERVICE) without CM_MCP_AUTH_TOKEN configured."
+            "Running on Cloud Run or Kubernetes without CM_MCP_AUTH_TOKEN configured."
         )
     if effective_token:
         app_stack = BearerAuthMiddleware(app_stack, effective_token)

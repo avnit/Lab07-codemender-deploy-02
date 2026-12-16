@@ -56,7 +56,7 @@ class RunnerServiceWrapper:
             )
 
             try:
-                from services.runner.cloud import CloudRunJobDispatcher, GcsTransit
+                from services.runner.cloud import GcsTransit, make_job_dispatcher
                 from services.runner.store import BigQueryStore
 
                 store = BigQueryStore(
@@ -67,7 +67,7 @@ class RunnerServiceWrapper:
                 )
                 store.ensure_schema()
                 transit = GcsTransit(runner_settings.project)
-                dispatcher = CloudRunJobDispatcher(
+                dispatcher = make_job_dispatcher(
                     project=runner_settings.project,
                     region=runner_settings.region,
                     job_name=runner_settings.job_name,

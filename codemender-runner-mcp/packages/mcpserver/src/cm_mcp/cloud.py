@@ -1,11 +1,14 @@
-"""Google Cloud adapters: GCS transit storage and Cloud Run Job dispatch.
+"""Cloud adapters: GCS transit storage and sandbox job dispatch.
 
-Both are small interfaces so the service can be unit tested with fakes.
+The sandbox job runs either as a Cloud Run Job or as Kubernetes Jobs, chosen
+by `CM_JOB_BACKEND` (see `make_job_dispatcher`). All are small interfaces so
+the service can be unit tested with fakes.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Optional, Protocol, Sequence
 
@@ -120,3 +123,110 @@ class CloudRunJobDispatcher:
     if execution.failed_count or execution.cancelled_count:
       return "FAILED"
     return "SUCCEEDED"
+
+
+_K8S_NAMESPACE_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+
+
+class KubernetesJobDispatcher:
+  """`JobDispatcher` that runs the sandbox as Kubernetes Jobs.
+
+  The job definition lives in a suspended CronJob named `template_name` (the
+  Kubernetes counterpart of the Cloud Run Job definition). Each call creates a
+  new Job from its `jobTemplate` with the first container's args overridden,
+  like `kubectl create job --from=cronjob/<template_name>`, so every
+  find/validate/fix call runs in its own ephemeral pod.
+
+  Execution names are `<namespace>/<job name>`.
+  """
+
+  def __init__(self, namespace: str, template_name: str, batch_api=None) -> None:
+    # pylint: disable=import-outside-toplevel
+    from kubernetes import client, config
+
+    if batch_api is None:
+      try:
+        config.load_incluster_config()
+      except config.ConfigException:
+        config.load_kube_config()
+      batch_api = client.BatchV1Api()
+    self._client = client
+    self._batch = batch_api
+    self._namespace = namespace
+    self._template_name = template_name
+
+  def start(self, args: Sequence[str]) -> str:
+    client = self._client
+    cron = self._batch.read_namespaced_cron_job(self._template_name, self._namespace)
+    template = cron.spec.job_template
+    spec = template.spec
+    containers = spec.template.spec.containers
+    if not containers:
+      raise ValueError(f"CronJob {self._template_name!r} has no containers.")
+    containers[0].args = list(args)
+    labels = dict((template.metadata.labels if template.metadata else None) or {})
+    labels["app.kubernetes.io/managed-by"] = "codemender"
+    labels["codemender/job-template"] = self._template_name
+    job = client.V1Job(
+        api_version="batch/v1",
+        kind="Job",
+        metadata=client.V1ObjectMeta(
+            generate_name=f"{self._template_name}-",
+            namespace=self._namespace,
+            labels=labels,
+            annotations={"cronjob.kubernetes.io/instantiate": "manual"},
+        ),
+        spec=spec,
+    )
+    created = self._batch.create_namespaced_job(self._namespace, job)
+    name = f"{self._namespace}/{created.metadata.name}"
+    logger.info("Started Kubernetes Job %s (args=%s)", name, args)
+    return name
+
+  def state(self, execution_name: str) -> str:
+    if not execution_name:
+      return "UNKNOWN"
+    namespace, _, name = execution_name.rpartition("/")
+    try:
+      job = self._batch.read_namespaced_job_status(name, namespace or self._namespace)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+      logger.warning("read_namespaced_job_status(%s) failed: %s", execution_name, exc)
+      return "UNKNOWN"
+    status = job.status
+    for cond in (status.conditions if status else None) or []:
+      if cond.status != "True":
+        continue
+      if cond.type == "Complete":
+        return "SUCCEEDED"
+      if cond.type == "Failed":
+        return "FAILED"
+    return "RUNNING"
+
+
+def _current_k8s_namespace() -> str:
+  try:
+    return Path(_K8S_NAMESPACE_FILE).read_text().strip()
+  except OSError:
+    return ""
+
+
+def make_job_dispatcher(project: str, region: str, job_name: str) -> JobDispatcher:
+  """Returns the dispatcher selected by `CM_JOB_BACKEND`.
+
+  `cloudrun` (default): executions of the Cloud Run Job `job_name`.
+  `kubernetes`: Jobs created from the suspended CronJob `job_name` in
+  `CM_K8S_NAMESPACE` (default: the pod's own namespace).
+  """
+  backend = os.environ.get("CM_JOB_BACKEND", "").strip().lower() or "cloudrun"
+  if backend in ("kubernetes", "k8s"):
+    namespace = (
+        os.environ.get("CM_K8S_NAMESPACE", "").strip()
+        or _current_k8s_namespace()
+        or "default"
+    )
+    return KubernetesJobDispatcher(namespace, job_name)
+  if backend in ("cloudrun", "cloud-run"):
+    return CloudRunJobDispatcher(project, region, job_name)
+  raise ValueError(
+      f"CM_JOB_BACKEND must be 'cloudrun' or 'kubernetes', got {backend!r}."
+  )
