@@ -44,8 +44,6 @@ spec:
                     configMapKeyRef:
                       name: codemender-config
                       key: GCP_PROJECT_ID
-                - name: GOOGLE_APPLICATION_CREDENTIALS
-                  value: /var/secrets/google/key.json
               resources:
                 requests:
                   cpu: 500m
@@ -57,12 +55,3 @@ spec:
                 allowPrivilegeEscalation: false
                 capabilities:
                   drop: ["ALL"]
-              volumeMounts:
-                - name: gcp-credentials
-                  mountPath: /var/secrets/google
-                  readOnly: true
-          volumes:
-            - name: gcp-credentials
-              secret:
-                secretName: gcp-credentials
-                optional: true
