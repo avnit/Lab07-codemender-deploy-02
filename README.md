@@ -23,6 +23,8 @@ Lab07-codemender-deploy-02/
 ├── codemender-mcp/                               # 14-tool FastMCP Cloud Run server (CodeMender, BQ, Logging)
 ├── codemender-runner-mcp/                        # Isolated Cloud Run Job execution sandbox & Terraform modules
 ├── deploy.sh                                     # One-command deploy of both Cloud Run services (gcloud only)
+├── deploy-k8s.sh                                 # Same services on Kubernetes (kind): build, load, apply k8s/
+├── k8s/                                          # Kustomize manifests for the Kubernetes deployment
 ├── .gitignore                                    # Ignores runtime assessment state, reports, and secrets
 └── README.md
 ```
@@ -64,6 +66,30 @@ Key deployment behaviors implemented by [`deploy.sh`](deploy.sh):
 Optional values are read from the environment or from [`codemender-mcp/.env.example`](codemender-mcp/.env.example) (`codemender-mcp/.env`); run `./deploy.sh --help` for the full list. The script is idempotent: re-running it rebuilds only images whose source changed.
 
 For subproject-specific guides, see [`codemender-mcp/README.md`](codemender-mcp/README.md) and [`codemender-mcp/DEPLOYMENT_AND_TESTING_GUIDE.md`](codemender-mcp/DEPLOYMENT_AND_TESTING_GUIDE.md).
+
+---
+
+## Deploying to Kubernetes (`deploy-k8s.sh`)
+
+The same two MCP servers and sandbox runner can run on Kubernetes instead of Cloud Run. [`deploy-k8s.sh`](deploy-k8s.sh) builds the three images with Docker, loads them into a kind cluster (default `ax-local`) and applies the Kustomize manifests in [`k8s/`](k8s/) to namespace `codemender`. It needs `docker`, `kind` and `kubectl` (it also finds them in `~/.ax/bin`).
+
+```bash
+./deploy-k8s.sh                                              # no GCP credentials yet
+GCP_SA_KEY_FILE=~/sa.json PROJECT_ID=<PROJECT_ID> ./deploy-k8s.sh  # full functionality
+kubectl -n codemender port-forward svc/codemender-mcp 8080:80      # http://localhost:8080/mcp
+```
+
+| Cloud Run | Kubernetes (`k8s/`) |
+| :--- | :--- |
+| Service `codemender-mcp` | Deployment + Service `codemender-mcp` (ClientIP session affinity for SSE) |
+| Service `codemender-runner-mcp` | Deployment + Service `codemender-runner-mcp` |
+| Job `codemender-runner` | Suspended CronJob `codemender-runner`, used only as a template: each `cm_find` / `cm_validate` / `cm_fix` call creates one Job from it with the container args overridden |
+| `roles/run.jobsExecutorWithOverrides` | Role `codemender-job-dispatcher` (get the CronJob, create/get Jobs) bound to the two MCP ServiceAccounts |
+| Secret Manager | Secrets `gcp-credentials` (`key.json`) and `codemender-secrets` (`github-token`, `mcp-auth-token`), both optional |
+
+The dispatcher is chosen by `CM_JOB_BACKEND` (`cloudrun`, the default, or `kubernetes`; see `make_job_dispatcher` in `codemender-mcp/services/runner/cloud.py`), so `deploy.sh` and Cloud Run keep working unchanged. Non-secret settings live in `k8s/config.env` (created from [`k8s/config.env.example`](k8s/config.env.example)).
+
+BigQuery, GCS, Cloud Logging and Vertex AI remain Google services. Without `GCP_SA_KEY_FILE`, `codemender-mcp` starts and serves `/healthz`, but its tools return errors, and `codemender-runner-mcp` (which opens BigQuery at startup) is kept at 0 replicas. The key's service account needs the same roles `deploy.sh` grants: BigQuery `dataEditor` on the dataset and `jobUser`, `storage.objectUser` on the transit bucket, `logging.logWriter` and `logging.viewer`, and `aiplatform.user` for the runner.
 
 ---
 

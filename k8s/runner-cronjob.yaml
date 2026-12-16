@@ -1,0 +1,68 @@
+# Job *definition* for the sandboxed runner (was the `codemender-runner` Cloud
+# Run Job). It is suspended and never fires on its schedule: the MCP servers
+# create one Job per find/validate/fix call from its jobTemplate, overriding
+# the container args (CM_JOB_BACKEND=kubernetes).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: codemender-runner
+spec:
+  suspend: true
+  schedule: "0 0 1 1 *"
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: codemender-runner
+    spec:
+      backoffLimit: 0                  # --max-retries 0
+      activeDeadlineSeconds: 10800     # --task-timeout 10800s
+      ttlSecondsAfterFinished: 86400   # keep finished Jobs a day for inspection
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: codemender-runner
+        spec:
+          serviceAccountName: codemender-runner
+          automountServiceAccountToken: false
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: runner
+              image: codemender-runner:local
+              imagePullPolicy: IfNotPresent
+              args: ["version"]          # replaced per execution
+              env:
+                - name: EPHEMERAL_SCRATCH_DIR
+                  value: /workspace
+                - name: GOOGLE_CLOUD_PROJECT
+                  valueFrom:
+                    configMapKeyRef:
+                      name: codemender-config
+                      key: GCP_PROJECT_ID
+                - name: GOOGLE_APPLICATION_CREDENTIALS
+                  value: /var/secrets/google/key.json
+              resources:
+                requests:
+                  cpu: 500m
+                  memory: 1Gi
+                limits:
+                  cpu: "2"
+                  memory: 4Gi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: gcp-credentials
+                  mountPath: /var/secrets/google
+                  readOnly: true
+          volumes:
+            - name: gcp-credentials
+              secret:
+                secretName: gcp-credentials
+                optional: true

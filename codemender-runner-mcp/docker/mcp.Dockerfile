@@ -39,7 +39,7 @@ RUN apt-get -o Acquire::Retries=5 update \
 WORKDIR /opt/codemender
 COPY packages/codemender ./packages/codemender/
 COPY packages/mcpserver ./packages/mcpserver/
-RUN pip install ./packages/codemender "./packages/mcpserver[gcp]"
+RUN pip install ./packages/codemender "./packages/mcpserver[gcp,k8s]"
 
 RUN groupadd --gid 10001 nonroot && \
     useradd --create-home --uid 10001 --gid 10001 --home-dir /home/nonroot nonroot && \

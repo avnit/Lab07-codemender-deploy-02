@@ -1,0 +1,112 @@
+# codemender-mcp: 14-tool MCP server (was the `codemender-mcp` Cloud Run service).
+# Endpoints: /mcp (streamable HTTP), /sse (SSE), /healthz.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: codemender-mcp
+  labels:
+    app.kubernetes.io/name: codemender-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: codemender-mcp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: codemender-mcp
+    spec:
+      serviceAccountName: codemender-mcp
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: codemender-mcp-server:local
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: codemender-config
+          env:
+            - name: PORT
+              value: "8080"
+            - name: CM_JOB_BACKEND
+              value: kubernetes
+            - name: CM_RUNNER_JOB_NAME
+              value: codemender-runner
+            - name: CM_K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: GOOGLE_APPLICATION_CREDENTIALS
+              value: /var/secrets/google/key.json
+            - name: GITHUB_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: codemender-secrets
+                  key: github-token
+                  optional: true
+            - name: CM_MCP_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: codemender-secrets
+                  key: mcp-auth-token
+                  optional: true
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 5
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: gcp-credentials
+              mountPath: /var/secrets/google
+              readOnly: true
+      volumes:
+        - name: gcp-credentials
+          secret:
+            secretName: gcp-credentials
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: codemender-mcp
+  labels:
+    app.kubernetes.io/name: codemender-mcp
+spec:
+  selector:
+    app.kubernetes.io/name: codemender-mcp
+  # Keeps an SSE client on the pod holding its session (Cloud Run --session-affinity).
+  sessionAffinity: ClientIP
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

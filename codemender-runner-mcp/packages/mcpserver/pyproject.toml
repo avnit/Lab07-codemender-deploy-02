@@ -21,6 +21,9 @@ gcp = [
     "google-cloud-run>=0.10.0",
     "google-cloud-storage>=2.14.0",
 ]
+k8s = [
+    "kubernetes>=29.0.0,<36.0.0",
+]
 
 [project.scripts]
 cm-mcp = "cm_mcp.server:main"

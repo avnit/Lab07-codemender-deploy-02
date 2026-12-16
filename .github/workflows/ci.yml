@@ -67,7 +67,7 @@ jobs:
             -e ./packages/codemender \
             -e "./packages/launcher[cloudrun]" \
             -e "./packages/repohost[github,gitlab]" \
-            -e ./packages/mcpserver \
+            -e "./packages/mcpserver[k8s]" \
             pytest pytest-cov httpx
 
       - name: Run workspace unit tests

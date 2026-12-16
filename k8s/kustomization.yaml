@@ -1,0 +1,21 @@
+# Kubernetes deployment of the CodeMender MCP services (replaces Cloud Run).
+#   cp config.env.example config.env   # once; edit GCP_PROJECT_ID etc.
+#   kubectl apply -k k8s/
+# or run ../deploy-k8s.sh, which also builds the images and loads them into kind.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: codemender
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: codemender
+    includeSelectors: false
+resources:
+  - namespace.yaml
+  - rbac.yaml
+  - runner-cronjob.yaml
+  - codemender-mcp.yaml
+  - codemender-runner-mcp.yaml
+configMapGenerator:
+  - name: codemender-config
+    envs:
+      - config.env
