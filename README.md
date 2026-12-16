@@ -20,8 +20,8 @@ Lab07-codemender-deploy-02/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml                                # Root CI: codemender-mcp, runner, shell, verifier & docs tests
-├── codemender-mcp/                               # 14-tool FastMCP Cloud Run server (CodeMender, BQ, Logging)
-├── codemender-runner-mcp/                        # Isolated Cloud Run Job execution sandbox & Terraform modules
+├── codemender-mcp/                               # 14-tool FastMCP server for Cloud Run or Kubernetes (CodeMender, BQ, Logging)
+├── codemender-runner-mcp/                        # Runner MCP server, sandbox runner job (Cloud Run Job or Kubernetes Job) & Terraform modules
 ├── deploy.sh                                     # One-command deploy: --target cloudrun (default) | gke | local
 ├── deploy-k8s.sh                                 # Local Kubernetes (kind) deploy, run by deploy.sh --target local
 ├── k8s/                                          # Kustomize manifests: base/ + overlays/local, overlays/gke (generated)
@@ -33,7 +33,7 @@ Lab07-codemender-deploy-02/
 
 ## Deploying Both Services (`deploy.sh`)
 
-`deploy.sh` deploys to one of three targets:
+A single script at the repository root deploys both MCP servers, the sandbox runner they dispatch to, and everything they depend on. It never prompts, and does **not** ask for a GitHub owner or repository: the target repository is an argument of the MCP tools. Wiz integration was removed from `codemender-mcp`, so deployment is Wiz-free and requires no Wiz secrets or connectors. It deploys to one of three targets:
 
 | `--target` | Runs on | Needs |
 | :--- | :--- | :--- |
@@ -41,9 +41,11 @@ Lab07-codemender-deploy-02/
 | `gke` | GKE (an Autopilot cluster `codemender` is created if missing; `--gke-cluster`, `--gke-location`) | as above, plus `kubectl` and `gke-gcloud-auth-plugin` |
 | `local` | Local Kubernetes (kind, default cluster `ax-local`; `--kind-cluster`) | `docker`, `kind`, `kubectl` (no `gcloud`) |
 
-The Cloud Run target is described first; see [Deploying to Kubernetes](#deploying-to-kubernetes-gke-or-local) for the other two.
+> **Lab 7 grading:** Goal 2 of the [verification skill](#running-goal-verification-on-demand-only) checks for the Cloud Run service and Cloud Run Job, so use the default `cloudrun` target for graded work. `gke` and `local` run the same code but are not graded.
 
-A single script at the repository root deploys both MCP servers and everything they depend on. It needs only `gcloud`, `bq`, and `python3` (no Terraform, no Docker), never prompts, and does **not** ask for a GitHub owner or repository: the target repository is an argument of the MCP tools. Wiz integration was removed from `codemender-mcp`, so deployment is Wiz-free and requires no Wiz secrets or connectors.
+### Cloud Run (default)
+
+The Cloud Run target needs only `gcloud`, `bq`, and `python3` (no Terraform, no Docker): images are built with Cloud Build. See [Deploying to Kubernetes](#deploying-to-kubernetes-gke-or-local) for the other two targets.
 
 ```bash
 gcloud config set project <PROJECT_ID>
@@ -73,7 +75,7 @@ Key deployment behaviors implemented by [`deploy.sh`](deploy.sh):
 - **Public URL auth & Org Policy fallback:** When `--allow-unauthenticated` is passed, provisions or reuses `codemender-mcp-auth-token` in Secret Manager for `codemender-runner-mcp`, while leaving `codemender-mcp` without a static bearer token by default (stripping any previously mounted `CM_MCP_AUTH_TOKEN`) so Gemini Enterprise **No Authentication** and OIDC callers are not rejected with `401` (pass `--require-auth-token` to also require `CM_MCP_AUTH_TOKEN` on `codemender-mcp`). Note that only `codemender-mcp` exposes the 14-tool catalog including `list_codemender_issues` (`codemender-runner-mcp` exposes only the 7 `cm_*` tools). If `--allow-unauthenticated` is rejected by a Domain Restricted Sharing Organization Policy, automatically retries with `--no-invoker-iam-check`.
 - **Warm instances for job watchers:** Defaults `MCP_MIN_INSTANCES=1` and `RUNNER_MCP_MIN_INSTANCES=1` (with `--no-cpu-throttling` and `--cpu-boost`) so background job watcher threads are not scaled to zero (set `MCP_MIN_INSTANCES=0` to override).
 
-Optional values are read from the environment or from [`codemender-mcp/.env.example`](codemender-mcp/.env.example) (`codemender-mcp/.env`); run `./deploy.sh --help` for the full list. The script is idempotent: re-running it rebuilds only images whose source changed.
+For the `cloudrun` and `gke` targets, optional values are read from the environment or from [`codemender-mcp/.env.example`](codemender-mcp/.env.example) (`codemender-mcp/.env`); run `./deploy.sh --help` for the full list. Both targets are idempotent: re-running rebuilds only images whose source changed.
 
 For subproject-specific guides, see [`codemender-mcp/README.md`](codemender-mcp/README.md) and [`codemender-mcp/DEPLOYMENT_AND_TESTING_GUIDE.md`](codemender-mcp/DEPLOYMENT_AND_TESTING_GUIDE.md).
 
