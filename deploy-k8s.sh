@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# deploy-k8s.sh -- deploy the CodeMender MCP services to Kubernetes (kind).
+# deploy-k8s.sh -- deploy the CodeMender MCP services to local Kubernetes (kind).
 #
-# Kubernetes counterpart of deploy.sh (Cloud Run). Builds the three images
-# locally with Docker, loads them into a kind cluster and applies k8s/:
+# Usually run as `./deploy.sh --target local`. Builds the three images locally
+# with Docker, loads them into a kind cluster and applies k8s/overlays/local:
 #   codemender-mcp         Deployment + Service   (codemender-mcp/Dockerfile)
 #   codemender-runner-mcp  Deployment + Service   (codemender-runner-mcp/docker/mcp.Dockerfile)
 #   codemender-runner      suspended CronJob used as the sandbox Job template
@@ -22,7 +22,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-K8S_DIR="${ROOT}/k8s"
+K8S_DIR="${ROOT}/k8s/overlays/local"
 NAMESPACE="codemender"
 
 c_bold=$'\033[1m'; c_red=$'\033[31m'; c_grn=$'\033[32m'; c_ylw=$'\033[33m'; c_off=$'\033[0m'
@@ -47,14 +47,14 @@ Environment (all optional)
   GCP_SA_KEY_FILE      GCP service-account JSON key -> Secret gcp-credentials
                        (BigQuery, GCS, Cloud Logging, Vertex AI). Without it the
                        tools fail and codemender-runner-mcp stays at 0 replicas.
-  PROJECT_ID           Written to k8s/config.env when that file is first created
+  PROJECT_ID           Written to config.env when that file is first created
   GITHUB_TOKEN         -> Secret codemender-secrets (key github-token)
-  CM_MCP_AUTH_TOKEN    -> Secret codemender-secrets (key mcp-auth-token); when set,
-                       both servers require "Authorization: Bearer <token>"
+  CM_MCP_AUTH_TOKEN    -> Secret codemender-secrets (mcp-auth-token, runner-mcp-auth-token);
+                       when set, both servers require "Authorization: Bearer <token>"
                        (GITHUB_TOKEN and CM_MCP_AUTH_TOKEN replace that Secret
                        together: pass both when changing either)
 
-Other settings live in k8s/config.env (copied from k8s/config.env.example).
+Other settings live in k8s/overlays/local/config.env (copied from config.env.example).
 EOF
 }
 
@@ -114,10 +114,10 @@ if ! $SKIP_BUILD; then
 fi
 
 # --------------------------------------------------------------- manifests
-step "Applying k8s/"
+step "Applying k8s/overlays/local"
 if [[ ! -f "${K8S_DIR}/config.env" ]]; then
   sed "s/^GCP_PROJECT_ID=.*/GCP_PROJECT_ID=${PROJECT_ID:-}/" "${K8S_DIR}/config.env.example" > "${K8S_DIR}/config.env"
-  ok "created k8s/config.env from config.env.example"
+  ok "created k8s/overlays/local/config.env from config.env.example"
 fi
 "${KUBECTL[@]}" apply -k "$K8S_DIR" >/dev/null
 ok "manifests applied"
@@ -132,7 +132,9 @@ fi
 if [[ -n "${GITHUB_TOKEN:-}" || -n "${CM_MCP_AUTH_TOKEN:-}" ]]; then
   secret_args=()
   [[ -z "${GITHUB_TOKEN:-}" ]] || secret_args+=(--from-literal=github-token="$GITHUB_TOKEN")
-  [[ -z "${CM_MCP_AUTH_TOKEN:-}" ]] || secret_args+=(--from-literal=mcp-auth-token="$CM_MCP_AUTH_TOKEN")
+  [[ -z "${CM_MCP_AUTH_TOKEN:-}" ]] || secret_args+=(
+    --from-literal=mcp-auth-token="$CM_MCP_AUTH_TOKEN"
+    --from-literal=runner-mcp-auth-token="$CM_MCP_AUTH_TOKEN")
   "${KUBECTL[@]}" -n "$NAMESPACE" create secret generic codemender-secrets "${secret_args[@]}" \
     --dry-run=client -o yaml | "${KUBECTL[@]}" apply -f - >/dev/null
   ok "codemender-secrets updated"

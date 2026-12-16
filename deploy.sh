@@ -1,21 +1,31 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# deploy.sh -- single entry point for the Lab 7 CodeMender Cloud Run services.
+# deploy.sh -- single entry point for the Lab 7 CodeMender MCP services.
 #
-# Deploys, with gcloud only (no Terraform, no Docker, no prompts):
-#   1. codemender-runner-mcp  Cloud Run service  (source: codemender-runner-mcp/)
-#   2. codemender-mcp         Cloud Run service  (source: codemender-mcp/)
-# plus what both of them need to work: Artifact Registry repo, GCS transit
-# bucket, BigQuery dataset, least-privilege service accounts and the sandboxed
-# `codemender-runner` Cloud Run Job they dispatch to.
+# Deploys the two MCP servers and the sandboxed runner they dispatch to:
+#   1. codemender-runner-mcp  (source: codemender-runner-mcp/)
+#   2. codemender-mcp         (source: codemender-mcp/)
+#   3. codemender-runner      sandbox job, one execution per find/validate/fix
+# to one of three targets (--target):
+#   cloudrun (default)  Cloud Run services + Cloud Run Job, gcloud only (no
+#                       Terraform, no Docker, no prompts).
+#   gke                 GKE (Autopilot cluster created if missing): images built
+#                       with Cloud Build, k8s/base manifests, Kubernetes Jobs,
+#                       Workload Identity instead of keys. gcloud + kubectl.
+#   local               Local Kubernetes (kind): runs deploy-k8s.sh, which builds
+#                       the images with Docker. No gcloud needed.
+# Cloud Run and GKE also create what the services need: Artifact Registry repo,
+# GCS transit bucket, BigQuery dataset and least-privilege service accounts.
 #
 # No GitHub owner/repository is needed at deploy time: the target repository is
 # an argument of the MCP tools. A GitHub token is optional (GITHUB_TOKEN); it is
 # only required to clone private repos and push fix branches / PRs.
 #
-#   ./deploy.sh                          # deploy everything
+#   ./deploy.sh                          # deploy everything to Cloud Run
 #   ./deploy.sh --only mcp               # only the codemender-mcp service
 #   ./deploy.sh --only runner-mcp        # only the codemender-runner-mcp service
+#   ./deploy.sh --target gke             # GKE cluster "codemender" in the region
+#   ./deploy.sh --target local           # kind cluster on this machine
 #   ./deploy.sh --help
 #
 # The script is idempotent: re-running it only rebuilds images whose source
@@ -55,21 +65,32 @@ usage() {
 Usage: ./deploy.sh [options]
 
 Options
+  -t, --target TARGET         Where to deploy: "cloudrun" (default), "gke" or "local"
   -p, --project ID            GCP project (default: $PROJECT_ID, .env, gcloud config)
   -r, --region REGION         GCP region (default: us-central1)
       --only TARGET           Deploy one service: "runner-mcp" or "mcp" (default: both)
+                              [cloudrun only]
       --skip-runner-job       Do not build/deploy the codemender-runner Cloud Run Job
                               (use when it already exists; the job must be present
-                              for cm_find / cm_validate / cm_fix to work)
+                              for cm_find / cm_validate / cm_fix to work) [cloudrun only]
       --allow-unauthenticated Public URLs. codemender-runner-mcp is protected by a
                               generated bearer token (Secret Manager: CM_MCP_AUTH_TOKEN);
                               codemender-mcp defaults to no app-level bearer token for
                               Gemini Enterprise "No Authentication" compatibility (pass
                               --require-auth-token to also require CM_MCP_AUTH_TOKEN).
-                              Default: IAM-only (roles/run.invoker).
+                              Default: IAM-only (roles/run.invoker). On gke: expose
+                              both Services through LoadBalancers with the same token
+                              rules (default: ClusterIP, reach them with port-forward).
       --require-auth-token    With --allow-unauthenticated, also mount CM_MCP_AUTH_TOKEN
                               on codemender-mcp (breaks clients without static headers).
+      --gke-cluster NAME      [gke] Cluster name (default: codemender; an Autopilot
+                              cluster is created if it does not exist)
+      --gke-location LOC      [gke] Cluster region or zone (default: --region)
+      --kind-cluster NAME     [local] kind cluster (default: ax-local)
   -h, --help                  Show this help
+
+Target "local" runs deploy-k8s.sh (Docker + kind, no gcloud); see
+./deploy-k8s.sh --help for its settings (GCP_SA_KEY_FILE, GITHUB_TOKEN, ...).
 
 Environment (all optional; also read from codemender-mcp/.env, or $ENV_FILE)
   PROJECT_ID / GCP_PROJECT_ID, REGION
@@ -107,18 +128,25 @@ load_env_file() {
 
 # ------------------------------------------------------------------ args
 ONLY="all"
+TARGET="${DEPLOY_TARGET:-cloudrun}"
 SKIP_RUNNER_JOB="${SKIP_RUNNER_JOB:-false}"
 ALLOW_UNAUTHENTICATED="${ALLOW_UNAUTHENTICATED:-false}"
 REQUIRE_MCP_AUTH_TOKEN="${REQUIRE_MCP_AUTH_TOKEN:-false}"
 CLI_PROJECT=""; CLI_REGION=""
+GKE_CLUSTER="${GKE_CLUSTER:-codemender}"; GKE_LOCATION="${GKE_LOCATION:-}"
+KIND_CLUSTER="${KIND_CLUSTER:-}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -p|--project|-r|--region|--only)
+    -p|--project|-r|--region|--only|-t|--target|--gke-cluster|--gke-location|--kind-cluster)
       [[ $# -ge 2 ]] || die "$1 needs a value."
       case "$1" in
         -p|--project) CLI_PROJECT="$2" ;;
         -r|--region) CLI_REGION="$2" ;;
         --only) ONLY="$2" ;;
+        -t|--target) TARGET="$2" ;;
+        --gke-cluster) GKE_CLUSTER="$2" ;;
+        --gke-location) GKE_LOCATION="$2" ;;
+        --kind-cluster) KIND_CLUSTER="$2" ;;
       esac
       shift ;;
     --skip-runner-job) SKIP_RUNNER_JOB=true ;;
@@ -138,12 +166,38 @@ case "$ONLY" in
   mcp|codemender-mcp) DEPLOY_RUNNER_MCP=false; DEPLOY_MCP=true ;;
   *) die "--only must be 'runner-mcp' or 'mcp' (got '${ONLY}')." ;;
 esac
+case "$TARGET" in
+  cloudrun|cloud-run|run) TARGET=cloudrun ;;
+  gke) ;;
+  local|kind|k8s) TARGET=local ;;
+  *) die "--target must be 'cloudrun', 'gke' or 'local' (got '${TARGET}')." ;;
+esac
+if [[ "$TARGET" != cloudrun ]]; then
+  # Both services and the runner are one set of manifests on Kubernetes.
+  [[ "$ONLY" == all ]] || die "--only applies to --target cloudrun only."
+  [[ "$SKIP_RUNNER_JOB" == false ]] || die "--skip-runner-job applies to --target cloudrun only."
+fi
+
+# ------------------------------------------------------------ local (kind)
+if [[ "$TARGET" == local ]]; then
+  [[ "$ALLOW_UNAUTHENTICATED" == false && "$REQUIRE_MCP_AUTH_TOKEN" == false ]] \
+    || die "--allow-unauthenticated / --require-auth-token apply to cloudrun and gke (set CM_MCP_AUTH_TOKEN for local)."
+  [[ -z "$CLI_PROJECT" ]] || export PROJECT_ID="$CLI_PROJECT"
+  LOCAL_ARGS=()
+  [[ -z "$KIND_CLUSTER" ]] || LOCAL_ARGS+=(--cluster "$KIND_CLUSTER")
+  exec "${ROOT}/deploy-k8s.sh" ${LOCAL_ARGS[@]+"${LOCAL_ARGS[@]}"}
+fi
 
 # ------------------------------------------------------------- preflight
 step "Checking prerequisites"
 for bin in gcloud bq python3; do
   command -v "$bin" >/dev/null 2>&1 || die "'$bin' is not installed (install Python 3 and the Google Cloud SDK)."
 done
+if [[ "$TARGET" == gke ]]; then
+  command -v kubectl >/dev/null 2>&1 || die "'kubectl' is not installed (gcloud components install kubectl)."
+  command -v gke-gcloud-auth-plugin >/dev/null 2>&1 \
+    || die "'gke-gcloud-auth-plugin' is not installed (gcloud components install gke-gcloud-auth-plugin)."
+fi
 for dir in "$RUNNER_SRC" "$MCP_SRC"; do
   [[ -d "${ROOT}/${dir}" ]] || die "Missing source directory: ${dir}/ (run deploy.sh from the repository root checkout)."
 done
@@ -214,19 +268,36 @@ RUNNER_IMAGE="${AR_PATH}/codemender-runner:${RUNNER_SRC_TAG}"
 RUNNER_MCP_IMAGE="${AR_PATH}/codemender-mcp:${RUNNER_SRC_TAG}"       # name fixed by cloudbuild.mcp.yaml
 MCP_IMAGE="${AR_PATH}/codemender-mcp-server:$(src_tag "$MCP_SRC")"
 
-info "project=${PROJECT_ID}  region=${REGION}  account=${ACCOUNT:-unknown}"
+GKE_LOCATION="${GKE_LOCATION:-$REGION}"
+K8S_NAMESPACE="codemender"   # fixed by k8s/base/kustomization.yaml
+
+info "target=${TARGET}  project=${PROJECT_ID}  region=${REGION}  account=${ACCOUNT:-unknown}"
 info "services: $($DEPLOY_RUNNER_MCP && printf '%s ' "$RUNNER_MCP_SERVICE")$($DEPLOY_MCP && printf '%s' "$MCP_SERVICE")"
-info "runner job: ${RUNNER_JOB}$($SKIP_RUNNER_JOB && printf ' (skipped)')"
-info "access: $([[ "$ALLOW_UNAUTHENTICATED" == true ]] && printf 'public URL' || printf 'IAM-only (roles/run.invoker)')"
+if [[ "$TARGET" == gke ]]; then
+  # The Kubernetes manifests use fixed names (namespace codemender).
+  [[ "$RUNNER_MCP_SERVICE" == codemender-runner-mcp && "$MCP_SERVICE" == codemender-mcp && "$RUNNER_JOB" == codemender-runner ]] \
+    || die "RUNNER_MCP_SERVICE / MCP_SERVICE / RUNNER_JOB cannot be renamed for --target gke."
+  info "cluster: ${GKE_CLUSTER} (${GKE_LOCATION}), namespace ${K8S_NAMESPACE}; runner: CronJob template ${RUNNER_JOB}"
+  info "access: $([[ "$ALLOW_UNAUTHENTICATED" == true ]] && printf 'public LoadBalancer' || printf 'in-cluster only (ClusterIP)')"
+else
+  info "runner job: ${RUNNER_JOB}$($SKIP_RUNNER_JOB && printf ' (skipped)')"
+  info "access: $([[ "$ALLOW_UNAUTHENTICATED" == true ]] && printf 'public URL' || printf 'IAM-only (roles/run.invoker)')"
+fi
 ok "prerequisites satisfied"
 
 # ------------------------------------------------------------------ APIs
 step "Enabling required APIs"
-gcloud services enable \
-  run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com \
-  bigquery.googleapis.com storage.googleapis.com logging.googleapis.com \
-  secretmanager.googleapis.com iam.googleapis.com aiplatform.googleapis.com \
-  --project "$PROJECT_ID" --quiet
+if [[ "$TARGET" == gke ]]; then
+  APIS=(container.googleapis.com)
+else
+  APIS=(run.googleapis.com)
+fi
+APIS+=(
+  cloudbuild.googleapis.com artifactregistry.googleapis.com
+  bigquery.googleapis.com storage.googleapis.com logging.googleapis.com
+  secretmanager.googleapis.com iam.googleapis.com aiplatform.googleapis.com
+)
+gcloud services enable "${APIS[@]}" --project "$PROJECT_ID" --quiet
 ok "APIs enabled"
 
 # ------------------------------------------------------- shared resources
@@ -524,6 +595,203 @@ options:
   logging: CLOUD_LOGGING_ONLY
 EOF
   build_with_config "$MCP_SERVICE" "$MCP_IMAGE" "$MCP_SRC" "$TMP_BUILD_CONFIG" "_IMAGE=${MCP_IMAGE}"
+fi
+
+# ==================================================================== GKE
+# Same images, service accounts, bucket, dataset and secrets as Cloud Run; the
+# workloads come from k8s/base with a generated overlay (k8s/overlays/gke).
+deploy_gke() {
+  local kctx="gke_${PROJECT_ID}_${GKE_LOCATION}_${GKE_CLUSTER}"
+  local kubectl_ctx=(kubectl --context "$kctx")
+  local describe=(gcloud container clusters describe "$GKE_CLUSTER" --location "$GKE_LOCATION" --project "$PROJECT_ID")
+  local overlay="${ROOT}/k8s/overlays/gke" pool node_sa pair ksa gsa svc_type secret_args=() ip url
+
+  step "GKE cluster ${GKE_CLUSTER} (${GKE_LOCATION})"
+  if "${describe[@]}" --format='value(name)' >/dev/null 2>&1; then
+    ok "cluster ${GKE_CLUSTER} exists"
+  else
+    info "creating Autopilot cluster ${GKE_CLUSTER}; this takes ~10 minutes"
+    gcloud container clusters create-auto "$GKE_CLUSTER" --location "$GKE_LOCATION" --project "$PROJECT_ID" --quiet \
+      || die "Could not create GKE cluster ${GKE_CLUSTER} in ${GKE_LOCATION}."
+    ok "created Autopilot cluster ${GKE_CLUSTER}"
+  fi
+  pool="$("${describe[@]}" --format='value(workloadIdentityConfig.workloadPool)' 2>/dev/null || true)"
+  [[ "$pool" == "${PROJECT_ID}.svc.id.goog" ]] \
+    || die "Workload Identity is not enabled on ${GKE_CLUSTER}. Enable it with: gcloud container clusters update ${GKE_CLUSTER} --location ${GKE_LOCATION} --project ${PROJECT_ID} --workload-pool=${PROJECT_ID}.svc.id.goog"
+  gcloud container clusters get-credentials "$GKE_CLUSTER" --location "$GKE_LOCATION" --project "$PROJECT_ID" --quiet >/dev/null 2>&1 \
+    || die "Could not get credentials for GKE cluster ${GKE_CLUSTER}."
+  ok "kubectl context ${kctx}"
+
+  # Nodes pull the images from Artifact Registry.
+  node_sa="$("${describe[@]}" --format='value(autoscaling.autoprovisioningNodePoolDefaults.serviceAccount)' 2>/dev/null || true)"
+  [[ -n "$node_sa" && "$node_sa" != default ]] \
+    || node_sa="$("${describe[@]}" --format='value(nodeConfig.serviceAccount)' 2>/dev/null || true)"
+  [[ -n "$node_sa" && "$node_sa" != default ]] || node_sa="${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+  retry gcloud artifacts repositories add-iam-policy-binding "$AR_REPO" --location "$REGION" --project "$PROJECT_ID" \
+    --member="serviceAccount:${node_sa}" --role=roles/artifactregistry.reader --quiet \
+    || warn "could not grant roles/artifactregistry.reader on ${AR_REPO} to node service account ${node_sa}"
+  ok "nodes (${node_sa}) can pull from ${AR_REPO}"
+
+  # Workload Identity: each Kubernetes ServiceAccount acts as its GCP one, so
+  # the pods get the same least-privilege roles as on Cloud Run, without keys.
+  step "Workload Identity"
+  for pair in "codemender-mcp=${MCP_SA}" "codemender-runner-mcp=${RUNNER_MCP_SA}" "codemender-runner=${RUNNER_SA}"; do
+    ksa="${pair%%=*}"; gsa="${pair#*=}"
+    retry gcloud iam service-accounts add-iam-policy-binding "$gsa" --project "$PROJECT_ID" \
+      --role=roles/iam.workloadIdentityUser \
+      --member="serviceAccount:${PROJECT_ID}.svc.id.goog[${K8S_NAMESPACE}/${ksa}]" --quiet \
+      || die "Could not let ${K8S_NAMESPACE}/${ksa} act as ${gsa}."
+    ok "${K8S_NAMESPACE}/${ksa} -> ${gsa}"
+  done
+
+  # Generated overlay: project settings, Artifact Registry images, Workload
+  # Identity annotations, runner size and Service type.
+  step "Kubernetes manifests (k8s/overlays/gke)"
+  svc_type=ClusterIP
+  [[ "$ALLOW_UNAUTHENTICATED" == true ]] && svc_type=LoadBalancer
+  mkdir -p "$overlay"
+  cat > "${overlay}/config.env" <<EOF
+GCP_PROJECT_ID=${PROJECT_ID}
+GCP_REGION=${REGION}
+BQ_DATASET=${BQ_DATASET}
+BQ_TABLE=${BQ_TABLE}
+BQ_LOCATION=${BQ_LOCATION}
+LOG_NAME_FILTER=${LOG_NAME_FILTER}
+CM_REPORTS_BUCKET=${BUCKET}
+CM_DEFAULT_PATCH_MODE=${PATCH_MODE}
+GITHUB_API_URL=${GITHUB_API_URL}
+EOF
+  {
+    cat <<EOF
+# Generated by deploy.sh --target gke; do not edit (re-run deploy.sh instead).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: ${K8S_NAMESPACE}
+resources:
+  - ../../base
+configMapGenerator:
+  - name: codemender-config
+    envs:
+      - config.env
+images:
+  - name: codemender-runner
+    newName: ${RUNNER_IMAGE%:*}
+    newTag: ${RUNNER_IMAGE##*:}
+  - name: codemender-runner-mcp
+    newName: ${RUNNER_MCP_IMAGE%:*}
+    newTag: ${RUNNER_MCP_IMAGE##*:}
+  - name: codemender-mcp-server
+    newName: ${MCP_IMAGE%:*}
+    newTag: ${MCP_IMAGE##*:}
+patches:
+EOF
+    for pair in "codemender-mcp=${MCP_SA}" "codemender-runner-mcp=${RUNNER_MCP_SA}" "codemender-runner=${RUNNER_SA}"; do
+      cat <<EOF
+  - patch: |-
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: ${pair%%=*}
+        annotations:
+          iam.gke.io/gcp-service-account: ${pair#*=}
+EOF
+    done
+    cat <<EOF
+  - patch: |-
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: codemender-runner
+      spec:
+        jobTemplate:
+          spec:
+            activeDeadlineSeconds: ${RUNNER_TIMEOUT%s}
+            template:
+              spec:
+                containers:
+                  - name: runner
+                    resources:
+                      requests: {cpu: "${RUNNER_CPU}", memory: "${RUNNER_MEMORY}"}
+                      limits: {cpu: "${RUNNER_CPU}", memory: "${RUNNER_MEMORY}"}
+EOF
+    for ksa in codemender-mcp codemender-runner-mcp; do
+      cat <<EOF
+  - patch: |-
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: ${ksa}
+      spec:
+        type: ${svc_type}
+EOF
+    done
+  } > "${overlay}/kustomization.yaml"
+  "${kubectl_ctx[@]}" apply -k "$overlay" >/dev/null || die "kubectl apply -k k8s/overlays/gke failed."
+  ok "manifests applied to namespace ${K8S_NAMESPACE}"
+
+  # Secret values come from Secret Manager (the same secrets Cloud Run mounts).
+  if secret_exists "$GITHUB_SECRET"; then
+    secret_args+=(--from-literal=github-token="${GITHUB_TOKEN:-$(gcloud secrets versions access latest --secret "$GITHUB_SECRET" --project "$PROJECT_ID")}")
+  fi
+  if [[ "$MOUNT_RUNNER_AUTH" == true || "$MOUNT_MCP_AUTH" == true ]]; then
+    local auth_value
+    auth_value="$(gcloud secrets versions access latest --secret "$AUTH_SECRET" --project "$PROJECT_ID")"
+    [[ "$MOUNT_RUNNER_AUTH" == true ]] && secret_args+=(--from-literal=runner-mcp-auth-token="$auth_value")
+    [[ "$MOUNT_MCP_AUTH" == true ]] && secret_args+=(--from-literal=mcp-auth-token="$auth_value")
+  fi
+  if (( ${#secret_args[@]} )); then
+    "${kubectl_ctx[@]}" -n "$K8S_NAMESPACE" create secret generic codemender-secrets "${secret_args[@]}" \
+      --dry-run=client -o yaml | "${kubectl_ctx[@]}" apply -f - >/dev/null
+    ok "Secret codemender-secrets synced from Secret Manager"
+  else
+    "${kubectl_ctx[@]}" -n "$K8S_NAMESPACE" delete secret codemender-secrets --ignore-not-found >/dev/null
+  fi
+
+  step "Rolling out"
+  "${kubectl_ctx[@]}" -n "$K8S_NAMESPACE" scale deployment/codemender-runner-mcp --replicas=1 >/dev/null
+  # Secrets are read at startup, so restart to pick up changed values.
+  "${kubectl_ctx[@]}" -n "$K8S_NAMESPACE" rollout restart deployment/codemender-mcp deployment/codemender-runner-mcp >/dev/null
+  "${kubectl_ctx[@]}" -n "$K8S_NAMESPACE" rollout status deployment/codemender-mcp --timeout=600s \
+    || die "codemender-mcp did not become ready (kubectl --context ${kctx} -n ${K8S_NAMESPACE} describe pods)."
+  "${kubectl_ctx[@]}" -n "$K8S_NAMESPACE" rollout status deployment/codemender-runner-mcp --timeout=600s \
+    || die "codemender-runner-mcp did not become ready (kubectl --context ${kctx} -n ${K8S_NAMESPACE} describe pods)."
+  ok "both deployments ready"
+
+  step "Done"
+  for ksa in codemender-runner-mcp codemender-mcp; do
+    if [[ "$svc_type" == LoadBalancer ]]; then
+      ip=""
+      for _ in $(seq 1 30); do
+        ip="$("${kubectl_ctx[@]}" -n "$K8S_NAMESPACE" get svc "$ksa" -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null || true)"
+        [[ -n "$ip" ]] && break
+        sleep 10
+      done
+      if [[ -n "$ip" ]]; then
+        url="http://${ip}"
+        ok "${ksa}: ${url}/mcp  (streamable HTTP)$([[ "$ksa" == codemender-mcp ]] && printf ', %s/sse  (SSE)' "$url")"
+      else
+        warn "${ksa}: LoadBalancer IP not assigned yet (kubectl --context ${kctx} -n ${K8S_NAMESPACE} get svc ${ksa})"
+      fi
+    else
+      ok "${ksa}: kubectl --context ${kctx} -n ${K8S_NAMESPACE} port-forward svc/${ksa} 8080:80  -> http://localhost:8080/mcp"
+    fi
+  done
+  if [[ "$svc_type" == LoadBalancer ]]; then
+    warn "LoadBalancer URLs are plain HTTP; put an HTTPS Ingress / Gateway in front for production use."
+    if [[ "$MOUNT_RUNNER_AUTH" == true || "$MOUNT_MCP_AUTH" == true ]]; then
+      cat <<EOF
+
+    Bearer-protected public MCP service(s) require:
+      Authorization: Bearer \$(gcloud secrets versions access latest --secret ${AUTH_SECRET} --project ${PROJECT_ID})
+EOF
+    fi
+  fi
+  info "sandbox runs: kubectl --context ${kctx} -n ${K8S_NAMESPACE} get jobs -l codemender/job-template=codemender-runner"
+}
+
+if [[ "$TARGET" == gke ]]; then
+  deploy_gke
+  exit 0
 fi
 
 # ------------------------------------------------------------- runner job

@@ -44,8 +44,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            - name: GOOGLE_APPLICATION_CREDENTIALS
-              value: /var/secrets/google/key.json
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -85,15 +83,6 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-          volumeMounts:
-            - name: gcp-credentials
-              mountPath: /var/secrets/google
-              readOnly: true
-      volumes:
-        - name: gcp-credentials
-          secret:
-            secretName: gcp-credentials
-            optional: true
 ---
 apiVersion: v1
 kind: Service

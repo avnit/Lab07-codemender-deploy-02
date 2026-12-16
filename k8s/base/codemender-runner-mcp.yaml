@@ -1,6 +1,6 @@
 # codemender-runner-mcp: the 7 cm_* tools (was the `codemender-runner-mcp`
-# Cloud Run service). It creates a BigQuery client at startup, so it needs the
-# gcp-credentials Secret; deploy-k8s.sh keeps it at 0 replicas until then.
+# Cloud Run service). It creates a BigQuery client at startup, so it needs GCP
+# credentials; the local deploy keeps it at 0 replicas until they exist.
 # `replicas` is left unset on purpose so re-applying does not undo that scale.
 apiVersion: apps/v1
 kind: Deployment
@@ -66,14 +66,12 @@ spec:
             - name: GITHUB_API_URL
               valueFrom:
                 configMapKeyRef: {name: codemender-config, key: GITHUB_API_URL}
-            - name: GOOGLE_APPLICATION_CREDENTIALS
-              value: /var/secrets/google/key.json
             - name: GITHUB_TOKEN
               valueFrom:
                 secretKeyRef: {name: codemender-secrets, key: github-token, optional: true}
             - name: CM_MCP_AUTH_TOKEN
               valueFrom:
-                secretKeyRef: {name: codemender-secrets, key: mcp-auth-token, optional: true}
+                secretKeyRef: {name: codemender-secrets, key: runner-mcp-auth-token, optional: true}
           startupProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 5
@@ -95,15 +93,6 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-          volumeMounts:
-            - name: gcp-credentials
-              mountPath: /var/secrets/google
-              readOnly: true
-      volumes:
-        - name: gcp-credentials
-          secret:
-            secretName: gcp-credentials
-            optional: true
 ---
 apiVersion: v1
 kind: Service

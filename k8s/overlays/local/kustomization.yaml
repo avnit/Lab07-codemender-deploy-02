@@ -1,0 +1,16 @@
+# Local / generic Kubernetes (kind). GCP access, when needed, comes from a
+# service-account key in the optional Secret gcp-credentials (key.json).
+#   cp config.env.example config.env   # once; edit GCP_PROJECT_ID etc.
+#   kubectl apply -k k8s/overlays/local
+# or run ./deploy.sh --target local, which also builds and loads the images.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: codemender
+resources:
+  - ../../base
+configMapGenerator:
+  - name: codemender-config
+    envs:
+      - config.env
+patches:
+  - path: gcp-credentials.yaml
